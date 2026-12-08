@@ -14,12 +14,17 @@ async fn main() {
     match influx_db {
         Ok(client) => {
             info!("influx_db: {:?}", client);
-            dsmrlib::DsmrClient {
-                serial_device: serial_device,
-                influx_db: client,
+            let dsmr_client = dsmrlib::DsmrClient {
+                serial_device,
+                influx_db: client.clone(),
+            };
+            // The worker loop stores frames; errors from the serial port
+            // or InfluxDB are logged here.
+            let store = dsmrlib::worker::InfluxDbStore::new(client);
+            match dsmr_client.stream(&store).await {
+                Ok(_) => {}
+                Err(e) => error!("Streaming stopped: {}", e),
             }
-            .send_to_influxdb()
-            .await
         }
         Err(e) => error!("{}", e),
     }
