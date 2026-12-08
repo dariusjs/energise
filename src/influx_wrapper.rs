@@ -1,2 +1,2 @@
-pub use self::influx_wrapper::InfluxDbClient;
-pub mod influx_wrapper;
+pub use self::influx::InfluxDbClient;
+pub mod influx;
