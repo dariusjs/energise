@@ -183,3 +183,27 @@ the note under it).
   - Note for the unit file on the Pi: if the watchdog switches to probing
     this endpoint, `HEARTBEAT_FILE` becomes optional, but keep the file
     writer until all deployments have migrated.
+
+### Privacy
+
+- [ ] **11. Audit all tests, fixtures, and docs for real device identifiers
+  and anonymise them.**
+  A P1 telegram carries unique equipment identifiers (OBIS `0-0:96.1.1`
+  electricity meter serial, `0-1:96.1.0` gas meter serial — hex-encoded
+  ASCII) plus consumption data that reveals household activity. None of
+  this belongs in the repo if it is ever made public.
+  - Grep the whole repo (tests, fixtures, docs, comments, example
+  telegrams) for the real identifiers — both the decoded serials and their
+  hex-ASCII forms (e.g. `4530303...`, `4730303...` from the 2026-12-12
+  capture) — and replace any hits with obvious dummies.
+  - Quick audit done 2026-12-12: current fixtures already use `123456`
+    (`src/dsmrlib/parser.rs:181,200,302`, `tests/pipeline.rs:87`); re-verify
+    whenever new frame fixtures are added (item 2's checksum work will add
+    some — use synthetic serials there, not the real capture).
+  - Check the captured telegrams themselves: `docs/` must never contain a
+    raw capture; the 2026-12-12 capture lives in gitignored
+    `.claude/captures/` (and `/tmp/p1_capture.txt` on the Pi) — keep it
+    that way or redact serials before ever committing one.
+  - Also worth a look: `energise.log` on the Pi may contain frames with
+    real identifiers if frames are ever logged at info/debug level; decide
+    whether log output should redact `0-0:96.1.1`/`0-1:96.1.0` values.
