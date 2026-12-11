@@ -5,38 +5,24 @@ or stops collecting data. Phases 1–2 (pipeline hardening, integration tests,
 heartbeat-based supervision) are complete; Phase 3 below is the remaining work
 from the 2026-12-11 architectural review.
 
-## Completed (2026-12-11)
+## Completed
 
 All work through Phase 2 (pipeline hardening and integration test) is complete
 and documented in [docs/changelog-energise.md](docs/changelog-energise.md):
 bounded channel, frame-loss counters, graceful shutdown, heartbeat file, parser
 error tracking, and end-to-end integration tests. See the changelog for details.
 
+Phase 3 item 1 (bounded InfluxDB startup retry) is complete (2026-12-12) and
+documented in the changelog under "plan phase 3". Completed items are removed
+from the lists below; the changelog is the record.
+
 ## Phase 3: remaining stability and performance improvements
 
-Identified in the 2026-12-11 architectural review. Ordered by impact; items
-1 and 2 are the ones that matter most (the only paths where the program can be
-alive-but-useless or silently wrong).
+Identified in the 2026-12-11 architectural review. Ordered by impact; item 2
+(checksum verification) is the one that matters most — the remaining path
+where the program can be silently wrong.
 
 ### Stability
-
-- [x] **1. Bound the InfluxDB startup retry so the process can exit and let systemd restart it.**
-  `InfluxDbClient::setup_database` (`src/influx_wrapper/influx.rs:33-48`) retries
-  `ensure_database` forever with exponential backoff. If the DB is down at boot,
-  the process stays alive but collects nothing — and the heartbeat file stays
-  *fresh* because the reader thread (which stamps `last_frame_ms`) runs fine, so
-  an external watchdog never restarts it. The systemd restart backstop only
-  helps if the process actually exits.
-  - Add a total retry budget (e.g. `SETUP_RETRY_BUDGET = 10 minutes`) tracked
-    across iterations of the loop.
-  - When the budget is exhausted, return `Err` from `setup_database` with a
-    clear message; `main` already propagates this, so the process exits
-    non-zero and systemd's `Restart=` policy takes over.
-  - Keep the per-attempt `error!` log so the retry history stays visible.
-  - Test: the budget-exhaustion path is hard to test without injecting a clock
-    or a fake client; at minimum extract the budget check into a small helper
-    and unit-test that it trips. If `ensure_database` can be made generic over
-    a trait, a test with an always-failing fake is straightforward.
 
 - [ ] **2. Verify the P1 frame checksum instead of skipping the `!` line.**
   `collect_frame` (`src/dsmrlib/serial.rs:57-59`) breaks at the `!XXXX`
@@ -163,9 +149,9 @@ alive-but-useless or silently wrong).
     (`HEALTH_MAX_AGE_SECS`, default 15s), 503 otherwise — a watchdog can
     then just probe the status code. The heartbeat file stays as-is for
     existing deployments; document both.
-  - Wire it into the Phase 3 item 1 fix: once startup retries are bounded,
-    the endpoint is what makes the failure *observable* if the budget is
-    ever raised instead of exiting.
+  - Wire it into the bounded-startup-retry fix (completed 2026-12-12): once
+    startup retries are bounded, the endpoint is what makes the failure
+    *observable* if the budget is ever raised instead of exiting.
   - Test: bind an ephemeral port (`0`), probe with `reqwest` against a mock
     store and a fake reader stamp, assert 200 → stale → 503; add the test
     to `tests/pipeline.rs`.
