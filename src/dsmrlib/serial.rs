@@ -25,7 +25,9 @@ const REOPEN_DELAY: u64 = 500;
 /// after a read error, so a transient disconnect doesn't permanently end
 /// collection.
 pub fn open_port(device: &str) -> Result<Box<dyn SerialPort>, std::io::Error> {
-    let port = serialport::new(device, BAUD_RATE).timeout(Duration::from_millis(TIMEOUT)).open()?;
+    let port = serialport::new(device, BAUD_RATE)
+        .timeout(Duration::from_millis(TIMEOUT))
+        .open()?;
     info!("Receiving data on {} at {} baud", device, BAUD_RATE);
     Ok(port)
 }
@@ -37,9 +39,7 @@ pub fn open_port(device: &str) -> Result<Box<dyn SerialPort>, std::io::Error> {
 /// real serial port. A read error is propagated to the caller, which
 /// decides what to do next — see `get_meter_data`, which logs it and
 /// reopens the port on transient disconnects.
-pub fn collect_frame<B>(
-    reader: B,
-) -> Result<Vec<String>, std::io::Error>
+pub fn collect_frame<B>(reader: B) -> Result<Vec<String>, std::io::Error>
 where
     B: Iterator<Item = Result<String, std::io::Error>>,
 {
@@ -177,7 +177,10 @@ pub fn get_meter_data(
         reader,
         sender,
         || {
-            log::info!("Attempting to reopen serial port {} after a read error", device);
+            log::info!(
+                "Attempting to reopen serial port {} after a read error",
+                device
+            );
             open_port(device).map(|port| BufReader::new(port).lines())
         },
         shutdown,
