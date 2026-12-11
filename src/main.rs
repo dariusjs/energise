@@ -74,7 +74,11 @@ async fn main() {
             // time so a fresh start never looks stale.
             let last_frame_ms = Arc::new(AtomicU64::new(heartbeat::now_ms()));
             if let Ok(path) = env::var("HEARTBEAT_FILE") {
-                heartbeat::spawn_writer(last_frame_ms.clone(), path.into(), heartbeat::WRITE_INTERVAL);
+                heartbeat::spawn_writer(
+                    last_frame_ms.clone(),
+                    path.into(),
+                    heartbeat::WRITE_INTERVAL,
+                );
             } else {
                 info!("HEARTBEAT_FILE not set: health-check file disabled");
             }

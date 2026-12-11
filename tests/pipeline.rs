@@ -52,7 +52,9 @@ struct FakeReader {
 
 impl FakeReader {
     fn new(lines: Vec<String>) -> Self {
-        FakeReader { lines: lines.into_iter().map(Ok).collect() }
+        FakeReader {
+            lines: lines.into_iter().map(Ok).collect(),
+        }
     }
 }
 
@@ -163,7 +165,13 @@ fn start_pipeline(
     let shutdown_for_thread = shutdown.clone();
     let last_frame_for_thread = last_frame_ms.clone();
     let reader_thread = std::thread::spawn(move || {
-        serial::read_frames(reader, sender, reopen, shutdown_for_thread, last_frame_for_thread)
+        serial::read_frames(
+            reader,
+            sender,
+            reopen,
+            shutdown_for_thread,
+            last_frame_for_thread,
+        )
     });
     let store = Arc::new(MockStore::default());
     let worker_store = store.clone();
@@ -193,20 +201,32 @@ async fn fake_serial_frames_become_valid_usage_data() {
     // Frame 1 values.
     assert_eq!(
         stored[0].power_receiving,
-        Reading::Measurement(Measurement { value: 0.229, unit: "kW".to_string() })
+        Reading::Measurement(Measurement {
+            value: 0.229,
+            unit: "kW".to_string()
+        })
     );
     assert_eq!(
         stored[0].gas_reading,
-        Reading::Measurement(Measurement { value: 3799.479, unit: "m3".to_string() })
+        Reading::Measurement(Measurement {
+            value: 3799.479,
+            unit: "m3".to_string()
+        })
     );
     // Frame 2 values — distinct, so both frames arrived in order.
     assert_eq!(
         stored[1].power_receiving,
-        Reading::Measurement(Measurement { value: 0.500, unit: "kW".to_string() })
+        Reading::Measurement(Measurement {
+            value: 0.500,
+            unit: "kW".to_string()
+        })
     );
     assert_eq!(
         stored[1].gas_reading,
-        Reading::Measurement(Measurement { value: 3800.000, unit: "m3".to_string() })
+        Reading::Measurement(Measurement {
+            value: 3800.000,
+            unit: "m3".to_string()
+        })
     );
     // The health-check timestamp was stamped by the reader.
     assert!(
@@ -243,11 +263,17 @@ async fn read_error_reopens_and_collection_resumes() {
     assert_eq!(stored.len(), 2, "collection should resume after the reopen");
     assert_eq!(
         stored[0].power_receiving,
-        Reading::Measurement(Measurement { value: 0.229, unit: "kW".to_string() })
+        Reading::Measurement(Measurement {
+            value: 0.229,
+            unit: "kW".to_string()
+        })
     );
     assert_eq!(
         stored[1].power_receiving,
-        Reading::Measurement(Measurement { value: 0.500, unit: "kW".to_string() })
+        Reading::Measurement(Measurement {
+            value: 0.500,
+            unit: "kW".to_string()
+        })
     );
 }
 
@@ -270,7 +296,10 @@ async fn malformed_frame_is_counted_and_skipped() {
     assert_eq!(stored.len(), 1, "only the valid frame should be stored");
     assert_eq!(
         stored[0].power_receiving,
-        Reading::Measurement(Measurement { value: 0.229, unit: "kW".to_string() })
+        Reading::Measurement(Measurement {
+            value: 0.229,
+            unit: "kW".to_string()
+        })
     );
     // The parse-error counter rose, so the rate of data loss is visible.
     // Delta-based because the counter is process-global and tests run in
@@ -280,4 +309,3 @@ async fn malformed_frame_is_counted_and_skipped() {
         "the malformed frame should have incremented PARSE_ERRORS"
     );
 }
-
