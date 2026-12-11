@@ -27,33 +27,37 @@ the note under it).
 
 - [ ] **2. Verify the P1 frame checksum instead of skipping the `!` line.**
 
-  > **⚠️ Status (2026-12-12): difficult — parked.** Investigation before
-  > implementation could not pin down the exact checksum parameters with
-  > confidence:
-  > - The plan below equates "CRC16/IBM-3D65" with "CRC-16/USB", but those
-  >   are *different* entries in the CRC catalogue (IBM-3D65 is unreflected;
-  >   USB reflects input and output). Picking the wrong one — or the wrong
-  >   byte range (header line in/out, CRLF handling) — would silently fail
-  >   *every* real frame and, with a drop policy, cause total data loss.
-  > - The Netbeheer Nederland DSMR 5.0.2 companion standard PDF
-  >   (<https://www.netbeheernederland.nl/publicatie/dsmr-502-p1-companion-standard>)
-  >   is marked unavailable and could not be extracted in this environment.
-  > - **Unblock path**: capture a few real telegrams from the Pi (e.g.
-  >   `cat /dev/ttyUSB0` for a minute), then verify candidate CRC variants
-  >   and byte ranges offline against the captured `!XXXX` values before
-  >   writing any Rust. Only ship the drop policy once a real frame passes.
-  >   A safer interim step is *monitor-only* mode: count and `warn!` on
-  >   mismatch but still forward the frame, so a wrong interpretation is
-  >   visible without risking data loss.
+  > **✅ Status (2026-12-12, later): unblocked — algorithm verified against
+  > real hardware.** Parked earlier because the checksum parameters could not
+  > be pinned down (the plan equated "CRC16/IBM-3D65" with "CRC-16/USB",
+  > which are different catalogue entries; the Netbeheer Nederland DSMR 5.0.2
+  > companion standard PDF is unavailable). Resolution:
+  > - Captured 12 real telegrams from the Pi (192.168.2.201, `/dev/ttyUSB0`,
+  >   115200 8N1) via a brief stop-service → `cat` → restart cycle
+  >   (~13 s data gap). Two readers on one UART split bytes between them, so
+  >   capture requires stopping `energise.service` first.
+  > - **Verified algorithm (12/12 frames match)**: CRC-16, reflected
+  >   (poly 0xA001, init 0x0000, no final xor — i.e. CRC-16/BUYPASS in the
+  >   catalogue), computed over the entire telegram from `/ISK...`
+  >   **including the `!` character**, compared against the 4 uppercase-hex
+  >   digits after it. Exact `\r\n` endings must be preserved (do not strip
+  >   `\r` before CRC). The old IBM-3D65/USB naming in this item was wrong.
+  > - Capture kept at `/tmp/p1_capture.txt` (local) for writing the Rust
+  >   unit test against known-good frames.
+  > - Suggested first step: *monitor-only* mode — count and `warn!` on
+  >   mismatch but still forward the frame — then switch to the drop policy
+  >   once confident.
 
   `collect_frame` (`src/dsmrlib/serial.rs:57-59`) breaks at the `!XXXX`
   checksum line without reading it, so a corrupt frame is forwarded to the
   parser and only caught if the content happens to fail deserialisation. A
   bit-flipped value that still parses is stored silently — the one path where
   silent data corruption can slip through today.
-  - DSMR 5 (this meter, `/ISK5\...`) uses CRC16/IBM-3D65 (CRC-16/USB) over the
-    bytes between the `/` header line and the `!` line, excluding the trailing
-    CRLF. The checksum text is the 4 hex digits after `!`.
+  - DSMR 5 (this meter, `/ISK5\...`) uses a reflected CRC-16 (poly 0xA001,
+    init 0x0000) over the whole telegram *including* the `!` character
+    (verified 12/12 against a real capture — see status above; the earlier
+    "CRC16/IBM-3D65 (CRC-16/USB)" description was wrong). The checksum text
+    is the 4 uppercase-hex digits after `!`.
   - Change `collect_frame` to return `(Vec<String>, Option<String>)` (the
     checksum line, if seen) or a small struct; keep the existing
     `Result<Vec<String>>` shape if a wrapper keeps the tests simpler.
