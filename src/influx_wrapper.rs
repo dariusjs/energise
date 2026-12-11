@@ -1,2 +1,2 @@
-pub use self::influx::InfluxDbClient;
+pub use self::influx::from_env;
 pub mod influx;

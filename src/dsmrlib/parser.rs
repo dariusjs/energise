@@ -2,10 +2,10 @@ use chrono::DateTime;
 use chrono::FixedOffset;
 use chrono::NaiveDateTime;
 use chrono::TimeZone;
+use log::error;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use log::error;
 
 /// A reading from the meter: either a measurement or a timestamp.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
@@ -97,7 +97,9 @@ pub fn deserialise_p1_message(message: &[String]) -> Result<UsageData, serde_jso
 
     for line in message.iter() {
         // Split the line into the record name and the value inside the brackets.
-        let Some((name, value)) = line.split_once('(') else { continue };
+        let Some((name, value)) = line.split_once('(') else {
+            continue;
+        };
         let value = value.strip_suffix(')').unwrap_or(value);
 
         match name {
@@ -113,14 +115,23 @@ pub fn deserialise_p1_message(message: &[String]) -> Result<UsageData, serde_jso
                 Some((ts, reading)) => {
                     match parse_date(ts) {
                         Ok(t) => {
-                            hash.insert("gas_timestamp", Reading::Timestamp(Timestamp { timestamp: t }));
+                            hash.insert(
+                                "gas_timestamp",
+                                Reading::Timestamp(Timestamp { timestamp: t }),
+                            );
                         }
                         Err(e) => error!("{}", e),
                     }
                     match reading.split_once('*') {
                         Some((v, unit)) => match v.parse::<f64>() {
                             Ok(value) => {
-                                hash.insert("0-1:24.2.1", Reading::Measurement(Measurement { value, unit: unit.to_string() }));
+                                hash.insert(
+                                    "0-1:24.2.1",
+                                    Reading::Measurement(Measurement {
+                                        value,
+                                        unit: unit.to_string(),
+                                    }),
+                                );
                             }
                             Err(e) => error!("{}", e),
                         },
@@ -130,18 +141,22 @@ pub fn deserialise_p1_message(message: &[String]) -> Result<UsageData, serde_jso
                 None => error!("Unexpected gas record format: {}", line),
             },
             // The other records we read are plain "value*unit" measurements.
-            "1-0:1.7.0" | "1-0:2.7.0" | "1-0:2.8.1" | "1-0:2.8.2"
-            | "1-0:1.8.1" | "1-0:1.8.2" | "1-0:32.7.0" | "1-0:31.7.0" => {
-                match value.split_once('*') {
-                    Some((v, unit)) => match v.parse::<f64>() {
-                        Ok(value) => {
-                            hash.insert(name, Reading::Measurement(Measurement { value, unit: unit.to_string() }));
-                        }
-                        Err(e) => error!("{}", e),
-                    },
-                    None => error!("No unit in reading {}: {}", name, value),
-                }
-            }
+            "1-0:1.7.0" | "1-0:2.7.0" | "1-0:2.8.1" | "1-0:2.8.2" | "1-0:1.8.1" | "1-0:1.8.2"
+            | "1-0:32.7.0" | "1-0:31.7.0" => match value.split_once('*') {
+                Some((v, unit)) => match v.parse::<f64>() {
+                    Ok(value) => {
+                        hash.insert(
+                            name,
+                            Reading::Measurement(Measurement {
+                                value,
+                                unit: unit.to_string(),
+                            }),
+                        );
+                    }
+                    Err(e) => error!("{}", e),
+                },
+                None => error!("No unit in reading {}: {}", name, value),
+            },
             // Other records (device ids, error counters) are ignored.
             _ => {}
         }
@@ -192,20 +207,53 @@ mod tests {
         let result = deserialise_p1_message(&sample_frame());
         let expected = UsageData {
             electricity_timestamp: Reading::Timestamp(Timestamp {
-                timestamp: FixedOffset::east_opt(3600).unwrap().with_ymd_and_hms(2020, 12, 21, 1, 8, 33).unwrap(),
+                timestamp: FixedOffset::east_opt(3600)
+                    .unwrap()
+                    .with_ymd_and_hms(2020, 12, 21, 1, 8, 33)
+                    .unwrap(),
             }),
-            power_receiving: Reading::Measurement(Measurement { value: 0.229, unit: "kW".to_string() }),
-            power_returning: Reading::Measurement(Measurement { value: 0.0, unit: "kW".to_string() }),
-            electricity_returned_reading_low_tariff: Reading::Measurement(Measurement { value: 0.0, unit: "kWh".to_string() }),
-            electricity_returned_reading_normal_tariff: Reading::Measurement(Measurement { value: 0.0, unit: "kWh".to_string() }),
-            electricity_reading_low_tariff: Reading::Measurement(Measurement { value: 2134.177, unit: "kWh".to_string() }),
-            electricity_reading_normal_tariff: Reading::Measurement(Measurement { value: 3448.211, unit: "kWh".to_string() }),
-            gas_reading: Reading::Measurement(Measurement { value: 3799.479, unit: "m3".to_string() }),
+            power_receiving: Reading::Measurement(Measurement {
+                value: 0.229,
+                unit: "kW".to_string(),
+            }),
+            power_returning: Reading::Measurement(Measurement {
+                value: 0.0,
+                unit: "kW".to_string(),
+            }),
+            electricity_returned_reading_low_tariff: Reading::Measurement(Measurement {
+                value: 0.0,
+                unit: "kWh".to_string(),
+            }),
+            electricity_returned_reading_normal_tariff: Reading::Measurement(Measurement {
+                value: 0.0,
+                unit: "kWh".to_string(),
+            }),
+            electricity_reading_low_tariff: Reading::Measurement(Measurement {
+                value: 2134.177,
+                unit: "kWh".to_string(),
+            }),
+            electricity_reading_normal_tariff: Reading::Measurement(Measurement {
+                value: 3448.211,
+                unit: "kWh".to_string(),
+            }),
+            gas_reading: Reading::Measurement(Measurement {
+                value: 3799.479,
+                unit: "m3".to_string(),
+            }),
             gas_timestamp: Reading::Timestamp(Timestamp {
-                timestamp: FixedOffset::east_opt(3600).unwrap().with_ymd_and_hms(2010, 12, 21, 1, 5, 11).unwrap(),
+                timestamp: FixedOffset::east_opt(3600)
+                    .unwrap()
+                    .with_ymd_and_hms(2010, 12, 21, 1, 5, 11)
+                    .unwrap(),
             }),
-            voltage: Reading::Measurement(Measurement { value: 236.7, unit: "V".to_string() }),
-            current: Reading::Measurement(Measurement { value: 1.0, unit: "A".to_string() }),
+            voltage: Reading::Measurement(Measurement {
+                value: 236.7,
+                unit: "V".to_string(),
+            }),
+            current: Reading::Measurement(Measurement {
+                value: 1.0,
+                unit: "A".to_string(),
+            }),
         };
         assert_eq!(result.unwrap(), expected);
     }
@@ -263,11 +311,35 @@ mod tests {
             "0-1:24.2.1(101221010511W)(03799.479*m3)".to_string(),
         ];
         let result = deserialise_p1_message(&message).unwrap();
-        assert_eq!(result.electricity_timestamp, Reading::Timestamp(Timestamp {
-            timestamp: FixedOffset::east_opt(3600).unwrap().with_ymd_and_hms(2020, 12, 21, 1, 8, 33).unwrap(),
-        }));
-        assert_eq!(result.power_receiving, Reading::Measurement(Measurement { value: 0.229, unit: "kW".to_string() }));
-        assert_eq!(result.voltage, Reading::Measurement(Measurement { value: 236.7, unit: "V".to_string() }));
-        assert_eq!(result.gas_reading, Reading::Measurement(Measurement { value: 3799.479, unit: "m3".to_string() }));
+        assert_eq!(
+            result.electricity_timestamp,
+            Reading::Timestamp(Timestamp {
+                timestamp: FixedOffset::east_opt(3600)
+                    .unwrap()
+                    .with_ymd_and_hms(2020, 12, 21, 1, 8, 33)
+                    .unwrap(),
+            })
+        );
+        assert_eq!(
+            result.power_receiving,
+            Reading::Measurement(Measurement {
+                value: 0.229,
+                unit: "kW".to_string()
+            })
+        );
+        assert_eq!(
+            result.voltage,
+            Reading::Measurement(Measurement {
+                value: 236.7,
+                unit: "V".to_string()
+            })
+        );
+        assert_eq!(
+            result.gas_reading,
+            Reading::Measurement(Measurement {
+                value: 3799.479,
+                unit: "m3".to_string()
+            })
+        );
     }
 }
