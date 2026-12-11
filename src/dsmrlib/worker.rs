@@ -22,7 +22,7 @@ pub static FRAMES_SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// real-time serial data and can't block forever on a single frame.
 const WRITE_RETRY_START: Duration = Duration::from_secs(1);
 const WRITE_RETRY_MAX: Duration = Duration::from_secs(30);
-const WRITE_MAX_ATTEMPTS: u32 = 5;
+const WRITE_MAX_ATTEMPTS: u32 = 3;
 
 /// Storage trait: writes one frame's UsageData to a storage backend.
 // The trait is only used within this crate, so the async_fn_in_trait
@@ -129,7 +129,7 @@ impl Storage for InfluxDbStore {
             };
             match self
                 .client
-                .write_points(points, Some(Precision::Seconds), None)
+                .write_points(points, Some(Precision::Nanoseconds), None)
                 .await
             {
                 Ok(()) => return Ok(()),
