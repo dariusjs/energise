@@ -87,15 +87,16 @@ pub fn usage_to_points(data: &UsageData) -> Result<Points<'_>, ErrorKind> {
 
 /// Build one InfluxDB point from a reading: measurement "dsmr", tags for
 /// the energy type, reading name, and unit, and a "value" field with the
-/// measurement. Timestamps get a 0.0 value and a "Nothing" unit tag.
+/// measurement. The timestamp argument carries the real `DateTime<FixedOffset>`,
+/// stored as the point's timestamp in nanoseconds.
 pub fn create_point<'a>(
     name: &'a str,
     energy_type: &'a str,
     reading: &'a str,
     value: &'a Reading,
-    _timestamp: &Reading,
+    timestamp: &Reading,
 ) -> Point<'a> {
-    Point::new(name)
+    let mut point = Point::new(name)
         .add_tag("energy_type", energy_type.to_string())
         .add_tag("reading", reading.to_string())
         .add_field(
@@ -111,7 +112,12 @@ pub fn create_point<'a>(
                 Reading::Measurement(value) => value.unit.to_string(),
                 _ => "Nothing".to_string(),
             },
-        )
+        );
+    // Attach the timestamp from the timestamp argument in nanoseconds.
+    if let Reading::Timestamp(t) = timestamp {
+        point = point.add_timestamp(t.timestamp.timestamp_nanos_opt().unwrap_or(0));
+    }
+    point
 }
 
 #[cfg(test)]
@@ -193,8 +199,9 @@ mod tests {
     }
 
     #[test]
-    fn test_timestamp_reading_yields_nothing_value() {
-        // A Timestamp reading gets a 0.0 value and "Nothing" unit tag.
+    fn test_timestamp_reading_carries_the_real_timestamp() {
+        // A Timestamp reading passes its real DateTime<FixedOffset> into the
+        // point's timestamp field, in nanoseconds.
         let timestamp_reading = Reading::Timestamp(Timestamp {
             timestamp: FixedOffset::east_opt(3600).unwrap().with_ymd_and_hms(2020, 12, 21, 1, 8, 33).unwrap(),
         });
@@ -205,10 +212,11 @@ mod tests {
             &timestamp_reading,
             &timestamp_reading,
         );
-        assert_eq!(point.fields.get("value"), Some(&Value::Float(0.0)));
-        assert_eq!(
-            point.tags.get("unit"),
-            Some(&Value::String("Nothing".into())),
-        );
+        // Extract the real DateTime<FixedOffset> out of the reading.
+        let dt = match &timestamp_reading {
+            Reading::Timestamp(t) => t.timestamp,
+            _ => unreachable!("fixture always uses a Timestamp reading"),
+        };
+        assert_eq!(point.timestamp, Some(dt.timestamp_nanos_opt().unwrap()));
     }
 }

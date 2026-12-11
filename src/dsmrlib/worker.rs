@@ -2,6 +2,27 @@ use super::parser::UsageData;
 use super::points::usage_to_points;
 use influx_db_client::Precision;
 use std::error::Error;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// Frame-loss counters (silent-failure risk: "no visibility into frame
+/// loss"). FRAMES_RECEIVED counts every frame handed to the worker loop;
+/// FRAMES_SKIPPED counts frames dropped after exhausted write retries or a
+/// failed point conversion. Both are logged at each skip and summarised when
+/// the worker exits, so an InfluxDB outage leaves a visible trail instead of
+/// only repeated "Giving up on this frame" lines.
+pub static FRAMES_RECEIVED: AtomicU64 = AtomicU64::new(0);
+pub static FRAMES_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Exponential-backoff bounds for retrying an InfluxDB write. The delay
+/// starts at `WRITE_RETRY_START` and doubles each failure, capped at
+/// `WRITE_RETRY_MAX`. After `WRITE_MAX_ATTEMPTS` failed attempts the frame
+/// is skipped so a transient blip doesn't end the worker. Write retries are
+/// bounded (unlike connection re-establishment) because the program reads
+/// real-time serial data and can't block forever on a single frame.
+const WRITE_RETRY_START: Duration = Duration::from_secs(1);
+const WRITE_RETRY_MAX: Duration = Duration::from_secs(30);
+const WRITE_MAX_ATTEMPTS: u32 = 5;
 
 /// Storage trait: writes one frame's UsageData to a storage backend.
 // The trait is only used within this crate, so the async_fn_in_trait
@@ -15,14 +36,59 @@ pub trait Storage {
 /// Parameterised over `S: Storage` so tests can exercise the loop with the
 /// mock, without a real InfluxDB or serial port.
 pub async fn run<S: Storage>(
-    receiver: &std::sync::mpsc::Receiver<UsageData>,
+    receiver: std::sync::mpsc::Receiver<UsageData>,
     store: &S,
 ) -> Result<(), Box<dyn Error>> {
-    // Loop until the reader thread disconnects the channel.
-    while let Ok(data) = receiver.recv() {
-        store.store(&data).await?;
+    // Loop until the reader thread disconnects the channel. The blocking
+    // recv() is offloaded to a dedicated blocking task, so it doesn't stall
+    // the async runtime; frames pass through a bounded async channel to the
+    // worker loop, where each one is stored asynchronously.
+    let (async_sender, mut async_receiver) = tokio::sync::mpsc::channel(1);
+    // The receiver is owned so it can be moved into the spawn_blocking
+    // closure (a reference to it wouldn't be Send). The blocking task keeps
+    // draining the std channel; blocking_send keeps back-pressure between
+    // reader and writer, and when the reader disconnects the sender is
+    // dropped, which ends the async loop.
+    // Spawn the blocking task; the handle is discarded because the task
+    // always terminates on its own: it ends when the reader drops the
+    // sender (recv() errors) or when this function returns and the async
+    // sender is dropped (blocking_send() errors). Since stream() consumes
+    // the client, repeated calls can't accumulate blocking tasks.
+    tokio::task::spawn_blocking(move || {
+        // Drain the std channel; Err(_) means the reader thread
+        // disconnected the channel and the loop ends.
+        while let Ok(data) = receiver.recv() {
+            // A failed send means the async loop ended and the sender was
+            // dropped; break out of the blocking task too.
+            if async_sender.blocking_send(data).is_err() {
+                break;
+            }
+        }
+    });
+    // Async loop: await each frame from the bounded async channel and store it.
+    loop {
+        let data = async_receiver.recv().await;
+        match data {
+            Some(data) => {
+                FRAMES_RECEIVED.fetch_add(1, Ordering::Relaxed);
+                store.store(&data).await?;
+            }
+            None => break, // sender dropped (reader disconnected).
+        }
     }
-    // Reached when the reader thread disconnects the channel.
+    // Reached when the reader thread disconnects the channel. Summarise the
+    // loss counters so frame loss is visible even if the logs scrolled by.
+    let received = FRAMES_RECEIVED.load(Ordering::Relaxed);
+    let skipped = FRAMES_SKIPPED.load(Ordering::Relaxed);
+    if skipped > 0 {
+        log::error!(
+            "Worker finished: {} of {} received frames were skipped (lost to write failures or conversion errors)",
+            skipped,
+            received
+        );
+    } else {
+        log::info!("Worker finished: {} frames received, 0 skipped", received);
+    }
     Ok(())
 }
 
@@ -40,13 +106,56 @@ impl InfluxDbStore {
 
 impl Storage for InfluxDbStore {
     async fn store(&self, data: &UsageData) -> Result<(), Box<dyn Error>> {
-        self.client
-            .write_points(
-                usage_to_points(data).unwrap(),
-                Some(Precision::Seconds),
-                None,
-            )
-            .await?;
+        // Retry the write with exponential backoff; if it still fails, skip
+        // this frame and continue so a transient InfluxDB/network blip
+        // doesn't end the worker (plan 1.2). Points are rebuilt each attempt
+        // because write_points consumes them.
+        let mut delay = WRITE_RETRY_START;
+        for attempt in 1..=WRITE_MAX_ATTEMPTS {
+            let points = match usage_to_points(data) {
+                Ok(points) => points,
+                Err(e) => {
+                    // A conversion failure is deterministic: retrying won't
+                    // help, so skip the frame. Count it so the loss is
+                    // visible in the summary.
+                    let skipped = FRAMES_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+                    log::error!(
+                        "Failed to convert usage data to points ({} frames skipped so far): {}",
+                        skipped,
+                        e
+                    );
+                    return Ok(());
+                }
+            };
+            match self
+                .client
+                .write_points(points, Some(Precision::Seconds), None)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    if attempt == WRITE_MAX_ATTEMPTS {
+                        let skipped = FRAMES_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+                        log::error!(
+                            "Giving up on this frame after {} write attempts, skipping ({} frames skipped so far): {}",
+                            WRITE_MAX_ATTEMPTS,
+                            skipped,
+                            e
+                        );
+                        return Ok(());
+                    }
+                    log::error!(
+                        "InfluxDB write failed (attempt {}/{}): {} — retrying in {}s",
+                        attempt,
+                        WRITE_MAX_ATTEMPTS,
+                        e,
+                        delay.as_secs()
+                    );
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(WRITE_RETRY_MAX);
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -115,7 +224,7 @@ mod tests {
             // Dropping the sender disconnects the channel, ending the loop.
         });
         let mock = MockStore { stored: Mutex::new(Vec::new()) };
-        run(&receiver, &mock).await.unwrap();
+        run(receiver, &mock).await.unwrap();
         let stored = mock.stored.lock().unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0], data);
