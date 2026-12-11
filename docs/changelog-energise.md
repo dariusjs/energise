@@ -1,199 +1,17 @@
-# Changelog — energise 0.4.1
+# Changelog — energise
 
-Worked on branch `bugfix/correct-thread-handling`, 2026-12-10 and 2026-12-11.
+Newest version first. Each version records what shipped, why, and how it
+was verified. Completed [plan.md](../plan.md) items are documented here and
+removed from the plan; version numbers increment per shipped batch of work.
 
-This release hardens the collection pipeline against the silent-failure
-mechanisms that could stop metric collection (tracked in
-[plan.md](../plan.md)). It replaces the faulty 0.4.0 behaviour that stopped
-collecting; the Raspberry Pi ran 0.3.2 until this landed.
+## 0.5.0
 
-## Fixed
+Worked on branch `feature/phase3-stability`, 2026-12-12 — Phase 3 of the
+reliability plan ([plan.md](../plan.md)).
 
-### Serial reader no longer dies on a transient read error (Phase 1.1)
+### Fixed (plan phase 3)
 
-- `collect_frame` now propagates a serial read error instead of silently
-  returning a partial frame, so the caller can react to it.
-- `get_meter_data` catches the error, logs it, and reopens the serial port
-  (`serial::open_port`) with a short back-off, so a transient USB disconnect
-  or timeout no longer ends collection permanently.
-- Fixed a missing `>` in the `get_meter_data` reader type that broke the build.
-
-### InfluxDB write errors no longer end the worker (Phase 1.2)
-
-- `InfluxDbStore::store` retries `write_points` with exponential backoff
-  (1s → 2s → 4s → 8s → 16s, capped at 30s) and skips the frame after 5 failed
-  attempts, so a transient network/DB hiccup doesn't stop the whole pipeline.
-- Write retries are bounded (unlike connection re-establishment) because the
-  program reads real-time serial data and can't block forever on a single
-  frame. If the connection is lost, frames are skipped until the server comes
-  back; HTTP requests resume automatically once the server is reachable.
-- Point-conversion failures are still skipped immediately (they are
-  deterministic, so retrying can't help).
-
-### Startup no longer exits when InfluxDB isn't up yet
-
-- `setup_database` retries the ping/create-database with exponential backoff
-  (1s, doubling, capped at 30s) and logs each failure, so a slow-starting
-  InfluxDB on boot is waited out instead of ending the program. systemd's
-  `Restart=always` remains the backstop for failures retry can't fix.
-
-## Changed
-
-### Streaming end is now visible (Phase 1.3)
-
-- `main` logs "Streaming ended" / "Streaming stopped: error" instead of
-  silently returning.
-- `DsmrClient::stream` keeps the reader thread's `JoinHandle`, joins it after
-  the worker loop, and logs whether the reader finished or panicked.
-
-### Lints
-
-- Resolved two clippy warnings (`single_match` in `points.rs`,
-  `needless_question_mark` in `mod.rs`) so `cargo clippy` is clean.
-
-## Fixed (2026-12-11, silent-failure risks)
-
-### The reader→writer channel is now bounded
-
-- `DsmrClient::stream` uses `std::sync::mpsc::sync_channel(10)` instead of an
-  unbounded `channel()`. When InfluxDB is down and frames pile up, the reader
-  thread blocks on `send` once 10 frames are queued, applying back-pressure
-  all the way to the serial port instead of growing the queue without limit
-  (a Pi with limited RAM could OOM during a prolonged outage).
-- `get_meter_data` now takes a `SyncSender<UsageData>` to match.
-
-### Frame loss is now counted and visible
-
-- Added `FRAMES_RECEIVED` / `FRAMES_SKIPPED` atomic counters in
-  `worker.rs`. Every frame handed to the worker loop is counted as received;
-  every frame dropped after exhausted write retries or a failed point
-  conversion is counted as skipped, with the running total logged at the
-  moment of the skip.
-- When the worker exits it logs a summary ("N of M received frames were
-  skipped"), so an InfluxDB outage leaves a visible trail of how much data
-  was lost instead of only repeated "Giving up on this frame" lines.
-
-### Health-check heartbeat file (liveness probe)
-
-- New `src/heartbeat.rs`: the reader thread stamps a shared "last frame
-  received" timestamp (ms since epoch) on every frame; a writer thread
-  persists it to the file named by the `HEARTBEAT_FILE` env var every 5s
-  (atomic temp-file + rename, so a watchdog never reads a half-written
-  value). The file is seeded with the process start time so a fresh start
-  never looks stale, and disabled with a log line when the env var is unset.
-- This closes the "process alive but not collecting" blind spot systemd can't
-  see: an external watchdog (systemd timer/cron) can compare the file's
-  timestamp to now and restart the binary when it goes stale (stuck serial
-  port, deadlocked reader). Chosen over the HTTP `/health` endpoint in the
-  plan to avoid a web-framework dependency for a single number.
-- Unit tests cover the atomic write and the writer thread refreshing the file.
-
-### Graceful shutdown on SIGTERM/SIGINT
-
-- `main` spawns a watcher task that listens for SIGTERM/SIGINT (`tokio::signal`)
-  and sets a shared `AtomicBool` shutdown flag.
-- `DsmrClient::stream` passes the flag to the reader thread, which checks it
-  between frames: the frame being collected still finishes, the reader stops
-  sending and drops the sender, and the worker **drains the already-queued
-  frames** into InfluxDB before exiting — so a systemd stop/restart no longer
-  silently discards buffered data.
-- If signal registration fails, the error is logged and the process behaves as
-  before (runs until killed) rather than shutting down spuriously.
-
-### Single-threaded reader investigated (no code change needed)
-
-- P1 is inherently serial (one frame per second); a second reader thread on
-  the same port would interleave bytes and corrupt frames, so it would make
-  reliability worse, not better. Redundancy for a stuck reader comes from the
-  heartbeat file + external watchdog instead.
-
-### Performance issues investigated (no code change needed)
-
-- **Blocking task per `stream()` call**: no accumulation is possible —
-  `stream(self, ...)` consumes the client, and each blocking task always
-  terminates on its own (reader drops the sender, or `run()` returns and the
-  async sender drops). Documented in a code comment in `worker.rs`.
-- **Async channel cap 1**: intentional back-pressure; the associated "std
-  channel grows" risk was resolved by the bounded `sync_channel(10)`.
-
-### Parser errors are now counted
-
-- Added a `PARSE_ERRORS` atomic counter in `serial.rs`. Each deserialisation
-  failure logs the running total, and the reader thread summarises the count
-  when it exits. If a meter firmware update changes the P1 format, the rising
-  count makes the rate of data loss visible instead of anonymous error lines.
-
-## Added (2026-12-11, integration test — plan phase 2)
-
-### End-to-end pipeline test with mocked serial data
-
-- New `tests/pipeline.rs` integration test (runs automatically in CI's
-  `cargo test` step on every push): realistic P1 frames feed the real
-  pipeline seams — `serial::read_frames` → bounded channel → `worker::run`
-  → a mock store — with no serial hardware and no InfluxDB.
-- Three cases:
-  - **Happy path**: two fake frames in, two valid `UsageData` records out
-    (values, order, and the stamped `last_frame_ms` timestamp asserted).
-  - **Read error**: a read error mid-stream reopens the "port" and
-    collection resumes — the second frame still arrives.
-  - **Malformed frame**: deserialisation failure is counted (`PARSE_ERRORS`)
-    and skipped, and the valid frames behind it still reach the store.
-- Supporting refactor: the reader core is now generic — `serial::read_frames`
-  takes any line iterator plus a reopen callback, and `get_meter_data` is a
-  thin wrapper over it — so the same loop runs against a real port and fake
-  data (the `FakeReader` reports end-of-stream as a read error so the reopen
-  path is exercised deterministically).
-- `Cargo.toml`: the lib crate is named `energise` (was `dsmrlib`) so the
-  integration tests can `use energise::dsmrlib::...`; `parser` and `serial`
-  are `pub` for the test seams. The bin target compiles its own module copies
-  and is unaffected.
-
-### Performance issues investigated (2026-12-11)
-
-- **Blocking task spawns on every `stream()` call**: no accumulation possible —
-  `stream(self, ...)` consumes the client, so each call owns exactly one
-  reader thread and one blocking task, and the blocking task always
-  terminates on its own (reader drops the sender → `recv()` errors, or
-  `run()` returns → `blocking_send()` errors). Documented in a code comment.
-
-- **Bounded async channel (cap 1)**: intentional back-pressure. The
-  "std channel grows" concern was resolved by the bounded `sync_channel(10)`
-  (silent-failure fix). The reader blocks while writes retry, which is the
-  correct behaviour for real-time meter data.
-
-## Added (2026-12-11, deployment)
-
-### Installation script for Raspberry Pi
-
-- New `scripts/install.sh`: deploys the binary and systemd unit file to the
-  Pi, reloads systemd, and enables the service. Supports `--dry-run` to
-  preview changes without applying them.
-- Chose a separate script over a `--startup` CLI flag inside the binary:
-  standard practice keeps deployment separate from application runtime, avoids
-  blurring the line between "run the app" and "configure the system," and makes
-  the binary easier to test.
-- The script writes the unit file (with `Requires=docker.service`, environment
-  variables, and `Restart=on-failure`), copies the binary, and runs
-  `systemctl daemon-reload` and `systemctl enable`.
-
-### CI improvements
-
-- Updated GitHub Actions workflow:
-  - Bumped `actions/checkout` and `actions/cache` from v3 to v4.
-  - Added explicit Rust toolchain installation with `rustfmt` and `clippy`.
-  - Added `cargo fmt --check` and `cargo clippy --all-targets --all-features -- -D warnings`
-    steps so formatting and lints are enforced in CI.
-  - Improved cache keys to include `Cargo.lock` hash for better invalidation.
-
-## Verification
-
-- `cargo build` — clean
-- `cargo clippy --all-targets` — clean (no warnings)
-- `cargo test` — 17 unit tests + 3 integration tests passed, 0 failed
-
-## Fixed (2026-12-12, plan phase 3)
-
-### Bounded InfluxDB startup retry (Phase 3.1)
+#### Bounded InfluxDB startup retry (Phase 3.1)
 
 - `InfluxDbClient::setup_database` (`src/influx_wrapper/influx.rs`) retried
   `ensure_database` **forever** with exponential backoff. If InfluxDB was down
@@ -219,9 +37,202 @@ collecting; the Raspberry Pi ran 0.3.2 until this landed.
   and unit-tested at the boundary (`retry_budget_trips_once_exhausted`):
   below the budget is false, exactly at and past it is true.
 
-### Verification (2026-12-12)
+### Verification
 
 - `cargo fmt` — clean
 - `cargo clippy --all-targets --all-features -- -D warnings` — clean
 - `cargo test` — 18 unit tests + 3 integration tests passed, 0 failed
   (up from 17 unit tests; the new test is `retry_budget_trips_once_exhausted`)
+
+## 0.4.1
+
+Worked on branch `bugfix/correct-thread-handling`, 2026-12-10 and 2026-12-11.
+
+This release hardens the collection pipeline against the silent-failure
+mechanisms that could stop metric collection (tracked in
+[plan.md](../plan.md)). It replaces the faulty 0.4.0 behaviour that stopped
+collecting; the Raspberry Pi ran 0.3.2 until this landed.
+
+### Fixed
+
+#### Serial reader no longer dies on a transient read error (Phase 1.1)
+
+- `collect_frame` now propagates a serial read error instead of silently
+  returning a partial frame, so the caller can react to it.
+- `get_meter_data` catches the error, logs it, and reopens the serial port
+  (`serial::open_port`) with a short back-off, so a transient USB disconnect
+  or timeout no longer ends collection permanently.
+- Fixed a missing `>` in the `get_meter_data` reader type that broke the build.
+
+#### InfluxDB write errors no longer end the worker (Phase 1.2)
+
+- `InfluxDbStore::store` retries `write_points` with exponential backoff
+  (1s → 2s → 4s → 8s → 16s, capped at 30s) and skips the frame after 5 failed
+  attempts, so a transient network/DB hiccup doesn't stop the whole pipeline.
+- Write retries are bounded (unlike connection re-establishment) because the
+  program reads real-time serial data and can't block forever on a single
+  frame. If the connection is lost, frames are skipped until the server comes
+  back; HTTP requests resume automatically once the server is reachable.
+- Point-conversion failures are still skipped immediately (they are
+  deterministic, so retrying can't help).
+
+#### Startup no longer exits when InfluxDB isn't up yet
+
+- `setup_database` retries the ping/create-database with exponential backoff
+  (1s, doubling, capped at 30s) and logs each failure, so a slow-starting
+  InfluxDB on boot is waited out instead of ending the program. systemd's
+  `Restart=always` remains the backstop for failures retry can't fix.
+
+### Changed
+
+#### Streaming end is now visible (Phase 1.3)
+
+- `main` logs "Streaming ended" / "Streaming stopped: error" instead of
+  silently returning.
+- `DsmrClient::stream` keeps the reader thread's `JoinHandle`, joins it after
+  the worker loop, and logs whether the reader finished or panicked.
+
+#### Lints
+
+- Resolved two clippy warnings (`single_match` in `points.rs`,
+  `needless_question_mark` in `mod.rs`) so `cargo clippy` is clean.
+
+### Fixed (2026-12-11, silent-failure risks)
+
+#### The reader→writer channel is now bounded
+
+- `DsmrClient::stream` uses `std::sync::mpsc::sync_channel(10)` instead of an
+  unbounded `channel()`. When InfluxDB is down and frames pile up, the reader
+  thread blocks on `send` once 10 frames are queued, applying back-pressure
+  all the way to the serial port instead of growing the queue without limit
+  (a Pi with limited RAM could OOM during a prolonged outage).
+- `get_meter_data` now takes a `SyncSender<UsageData>` to match.
+
+#### Frame loss is now counted and visible
+
+- Added `FRAMES_RECEIVED` / `FRAMES_SKIPPED` atomic counters in
+  `worker.rs`. Every frame handed to the worker loop is counted as received;
+  every frame dropped after exhausted write retries or a failed point
+  conversion is counted as skipped, with the running total logged at the
+  moment of the skip.
+- When the worker exits it logs a summary ("N of M received frames were
+  skipped"), so an InfluxDB outage leaves a visible trail of how much data
+  was lost instead of only repeated "Giving up on this frame" lines.
+
+#### Health-check heartbeat file (liveness probe)
+
+- New `src/heartbeat.rs`: the reader thread stamps a shared "last frame
+  received" timestamp (ms since epoch) on every frame; a writer thread
+  persists it to the file named by the `HEARTBEAT_FILE` env var every 5s
+  (atomic temp-file + rename, so a watchdog never reads a half-written
+  value). The file is seeded with the process start time so a fresh start
+  never looks stale, and disabled with a log line when the env var is unset.
+- This closes the "process alive but not collecting" blind spot systemd can't
+  see: an external watchdog (systemd timer/cron) can compare the file's
+  timestamp to now and restart the binary when it goes stale (stuck serial
+  port, deadlocked reader). Chosen over the HTTP `/health` endpoint in the
+  plan to avoid a web-framework dependency for a single number.
+- Unit tests cover the atomic write and the writer thread refreshing the file.
+
+#### Graceful shutdown on SIGTERM/SIGINT
+
+- `main` spawns a watcher task that listens for SIGTERM/SIGINT (`tokio::signal`)
+  and sets a shared `AtomicBool` shutdown flag.
+- `DsmrClient::stream` passes the flag to the reader thread, which checks it
+  between frames: the frame being collected still finishes, the reader stops
+  sending and drops the sender, and the worker **drains the already-queued
+  frames** into InfluxDB before exiting — so a systemd stop/restart no longer
+  silently discards buffered data.
+- If signal registration fails, the error is logged and the process behaves as
+  before (runs until killed) rather than shutting down spuriously.
+
+#### Single-threaded reader investigated (no code change needed)
+
+- P1 is inherently serial (one frame per second); a second reader thread on
+  the same port would interleave bytes and corrupt frames, so it would make
+  reliability worse, not better. Redundancy for a stuck reader comes from the
+  heartbeat file + external watchdog instead.
+
+#### Performance issues investigated (no code change needed)
+
+- **Blocking task per `stream()` call**: no accumulation is possible —
+  `stream(self, ...)` consumes the client, and each blocking task always
+  terminates on its own (reader drops the sender, or `run()` returns and the
+  async sender drops). Documented in a code comment in `worker.rs`.
+- **Async channel cap 1**: intentional back-pressure; the associated "std
+  channel grows" risk was resolved by the bounded `sync_channel(10)`.
+
+#### Parser errors are now counted
+
+- Added a `PARSE_ERRORS` atomic counter in `serial.rs`. Each deserialisation
+  failure logs the running total, and the reader thread summarises the count
+  when it exits. If a meter firmware update changes the P1 format, the rising
+  count makes the rate of data loss visible instead of anonymous error lines.
+
+### Added (2026-12-11, integration test — plan phase 2)
+
+#### End-to-end pipeline test with mocked serial data
+
+- New `tests/pipeline.rs` integration test (runs automatically in CI's
+  `cargo test` step on every push): realistic P1 frames feed the real
+  pipeline seams — `serial::read_frames` → bounded channel → `worker::run`
+  → a mock store — with no serial hardware and no InfluxDB.
+- Three cases:
+  - **Happy path**: two fake frames in, two valid `UsageData` records out
+    (values, order, and the stamped `last_frame_ms` timestamp asserted).
+  - **Read error**: a read error mid-stream reopens the "port" and
+    collection resumes — the second frame still arrives.
+  - **Malformed frame**: deserialisation failure is counted (`PARSE_ERRORS`)
+    and skipped, and the valid frames behind it still reach the store.
+- Supporting refactor: the reader core is now generic — `serial::read_frames`
+  takes any line iterator plus a reopen callback, and `get_meter_data` is a
+  thin wrapper over it — so the same loop runs against a real port and fake
+  data (the `FakeReader` reports end-of-stream as a read error so the reopen
+  path is exercised deterministically).
+- `Cargo.toml`: the lib crate is named `energise` (was `dsmrlib`) so the
+  integration tests can `use energise::dsmrlib::...`; `parser` and `serial`
+  are `pub` for the test seams. The bin target compiles its own module copies
+  and is unaffected.
+
+#### Performance issues investigated (2026-12-11)
+
+- **Blocking task spawns on every `stream()` call**: no accumulation possible —
+  `stream(self, ...)` consumes the client, so each call owns exactly one
+  reader thread and one blocking task, and the blocking task always
+  terminates on its own (reader drops the sender → `recv()` errors, or
+  `run()` returns → `blocking_send()` errors). Documented in a code comment.
+
+- **Bounded async channel (cap 1)**: intentional back-pressure. The
+  "std channel grows" concern was resolved by the bounded `sync_channel(10)`
+  (silent-failure fix). The reader blocks while writes retry, which is the
+  correct behaviour for real-time meter data.
+
+### Added (2026-12-11, deployment)
+
+#### Installation script for Raspberry Pi
+
+- New `scripts/install.sh`: deploys the binary and systemd unit file to the
+  Pi, reloads systemd, and enables the service. Supports `--dry-run` to
+  preview changes without applying them.
+- Chose a separate script over a `--startup` CLI flag inside the binary:
+  standard practice keeps deployment separate from application runtime, avoids
+  blurring the line between "run the app" and "configure the system," and makes
+  the binary easier to test.
+- The script writes the unit file (with `Requires=docker.service`, environment
+  variables, and `Restart=on-failure`), copies the binary, and runs
+  `systemctl daemon-reload` and `systemctl enable`.
+
+#### CI improvements
+
+- Updated GitHub Actions workflow:
+  - Bumped `actions/checkout` and `actions/cache` from v3 to v4.
+  - Added explicit Rust toolchain installation with `rustfmt` and `clippy`.
+  - Added `cargo fmt --check` and `cargo clippy --all-targets --all-features -- -D warnings`
+    steps so formatting and lints are enforced in CI.
+  - Improved cache keys to include `Cargo.lock` hash for better invalidation.
+
+### Verification
+
+- `cargo build` — clean
+- `cargo clippy --all-targets` — clean (no warnings)
+- `cargo test` — 17 unit tests + 3 integration tests passed, 0 failed
