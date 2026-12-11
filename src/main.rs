@@ -89,6 +89,12 @@ async fn main() {
                 Err(e) => error!("Streaming stopped: {}", e),
             }
         }
-        Err(e) => error!("{}", e),
+        // Exit non-zero: systemd's `Restart=on-failure` only restarts on a
+        // non-zero exit, so returning normally here would leave the service
+        // "active" but doing nothing.
+        Err(e) => {
+            error!("{}", e);
+            std::process::exit(1);
+        }
     }
 }

@@ -190,3 +190,38 @@ collecting; the Raspberry Pi ran 0.3.2 until this landed.
 - `cargo build` — clean
 - `cargo clippy --all-targets` — clean (no warnings)
 - `cargo test` — 17 unit tests + 3 integration tests passed, 0 failed
+
+## Fixed (2026-12-12, plan phase 3)
+
+### Bounded InfluxDB startup retry (Phase 3.1)
+
+- `InfluxDbClient::setup_database` (`src/influx_wrapper/influx.rs`) retried
+  `ensure_database` **forever** with exponential backoff. If InfluxDB was down
+  at boot, the process stayed alive but collected nothing — and because the
+  heartbeat writer is only spawned after `setup_database` succeeds, the
+  heartbeat file was never seeded, leaving an external watchdog nothing to
+  observe. Retrying forever also defeated the systemd restart backstop.
+- Added `SETUP_RETRY_BUDGET = 10 minutes`, tracked across loop iterations with
+  a start `Instant` and an attempts counter. Each failure still logs an
+  `error!` line (per-attempt retry history stays visible), but once the
+  elapsed time passes the budget the loop returns `Err` with a message naming
+  the address, attempt count, elapsed seconds, and last error — and the
+  process exits so systemd's `Restart=on-failure` can start a fresh one.
+- **Deviation from the plan**: plan.md item 1 claimed "`main` already
+  propagates this, so the process exits non-zero." Reading `main.rs` showed
+  the `Err` arm only logged the error and returned normally — exit code 0,
+  which `Restart=on-failure` does **not** act on. Fixed in `src/main.rs`: the
+  arm now logs the error and calls `std::process::exit(1)`, matching the
+  existing fail-fast arms for missing env vars.
+- Testability: as the plan anticipated, the budget-exhaustion path is hard to
+  exercise without injecting a clock or a fake client, so the check was
+  extracted into a small pure helper `retry_budget_exhausted(elapsed, budget)`
+  and unit-tested at the boundary (`retry_budget_trips_once_exhausted`):
+  below the budget is false, exactly at and past it is true.
+
+### Verification (2026-12-12)
+
+- `cargo fmt` — clean
+- `cargo clippy --all-targets --all-features -- -D warnings` — clean
+- `cargo test` — 18 unit tests + 3 integration tests passed, 0 failed
+  (up from 17 unit tests; the new test is `retry_budget_trips_once_exhausted`)
