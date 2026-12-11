@@ -19,12 +19,33 @@ from the lists below; the changelog is the record.
 ## Phase 3: remaining stability and performance improvements
 
 Identified in the 2026-12-11 architectural review. Ordered by impact; item 2
-(checksum verification) is the one that matters most — the remaining path
-where the program can be silently wrong.
+(checksum verification) would be the one that matters most — the remaining
+path where the program can be silently wrong — but it is parked for now (see
+the note under it).
 
 ### Stability
 
 - [ ] **2. Verify the P1 frame checksum instead of skipping the `!` line.**
+
+  > **⚠️ Status (2026-12-12): difficult — parked.** Investigation before
+  > implementation could not pin down the exact checksum parameters with
+  > confidence:
+  > - The plan below equates "CRC16/IBM-3D65" with "CRC-16/USB", but those
+  >   are *different* entries in the CRC catalogue (IBM-3D65 is unreflected;
+  >   USB reflects input and output). Picking the wrong one — or the wrong
+  >   byte range (header line in/out, CRLF handling) — would silently fail
+  >   *every* real frame and, with a drop policy, cause total data loss.
+  > - The Netbeheer Nederland DSMR 5.0.2 companion standard PDF
+  >   (<https://www.netbeheernederland.nl/publicatie/dsmr-502-p1-companion-standard>)
+  >   is marked unavailable and could not be extracted in this environment.
+  > - **Unblock path**: capture a few real telegrams from the Pi (e.g.
+  >   `cat /dev/ttyUSB0` for a minute), then verify candidate CRC variants
+  >   and byte ranges offline against the captured `!XXXX` values before
+  >   writing any Rust. Only ship the drop policy once a real frame passes.
+  >   A safer interim step is *monitor-only* mode: count and `warn!` on
+  >   mismatch but still forward the frame, so a wrong interpretation is
+  >   visible without risking data loss.
+
   `collect_frame` (`src/dsmrlib/serial.rs:57-59`) breaks at the `!XXXX`
   checksum line without reading it, so a corrupt frame is forwarded to the
   parser and only caught if the content happens to fail deserialisation. A
