@@ -273,13 +273,13 @@ mod tests {
         // Lines before the '/' header are skipped.
         let reader = fake_lines(vec![
             Ok("before-header".to_string()),
-            Ok("/ISK5\\2M550E-1012".to_string()),
+            Ok("/ISK5\\TEST-METER-0001".to_string()),
             Ok("0-0:1.0.0(201221010833W)".to_string()),
             Ok("!checksum".to_string()),
         ]);
         let frame = collect_frame(reader).unwrap();
         assert_eq!(frame.len(), 2);
-        assert_eq!(frame[0], "/ISK5\\2M550E-1012");
+        assert_eq!(frame[0], "/ISK5\\TEST-METER-0001");
         assert_eq!(frame[1], "0-0:1.0.0(201221010833W)");
     }
 
@@ -287,10 +287,10 @@ mod tests {
     fn test_collect_frame_stops_at_checksum() {
         // The frame ends at (but excludes) the '!' checksum line.
         let reader = fake_lines(vec![
-            Ok("/ISK5\\2M550E-1012".to_string()),
+            Ok("/ISK5\\TEST-METER-0001".to_string()),
             Ok("1-0:1.7.0(00.229*kW)".to_string()),
             Ok("!1154".to_string()),
-            Ok("/ISK5\\2M550E-1012".to_string()), // next frame header, not taken
+            Ok("/ISK5\\TEST-METER-0001".to_string()), // next frame header, not taken
         ]);
         let frame = collect_frame(reader).unwrap();
         assert_eq!(frame.len(), 2);
@@ -314,7 +314,7 @@ mod tests {
         // collect_frame logs it and propagates the error, so get_meter_data
         // can reopen the port on transient disconnects and collection resumes.
         let reader = fake_lines(vec![
-            Ok("/ISK5\\2M550E-1012".to_string()),
+            Ok("/ISK5\\TEST-METER-0001".to_string()),
             Err(std::io::Error::other("read failed")),
         ]);
         let result = collect_frame(reader);

@@ -85,7 +85,7 @@ fn failing_reopen() -> impl FnMut() -> Result<FakeReader, std::io::Error> {
 /// Winter-time timestamps (`W`, +1h).
 fn frame_one() -> Vec<String> {
     vec![
-        "/ISK5\\2M550E-1012".to_string(),
+        "/ISK5\\TEST-METER-0001".to_string(),
         "1-3:0.2.8(50)".to_string(),
         "0-0:1.0.0(201221010833W)".to_string(),
         "0-0:96.1.1(123456)".to_string(),
@@ -107,7 +107,7 @@ fn frame_one() -> Vec<String> {
 /// apart and prove both arrived in order.
 fn frame_two() -> Vec<String> {
     vec![
-        "/ISK5\\2M550E-1012".to_string(),
+        "/ISK5\\TEST-METER-0001".to_string(),
         "0-0:1.0.0(201221010933W)".to_string(),
         "1-0:1.8.1(002134.677*kWh)".to_string(),
         "1-0:1.8.2(003448.711*kWh)".to_string(),
@@ -126,7 +126,7 @@ fn frame_two() -> Vec<String> {
 /// frame must be skipped (and counted) without stopping the pipeline.
 fn malformed_frame() -> Vec<String> {
     vec![
-        "/ISK5\\2M550E-1012".to_string(),
+        "/ISK5\\TEST-METER-0001".to_string(),
         "1-0:1.7.0(00.229*kW)".to_string(),
         "!".to_string(),
     ]

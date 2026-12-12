@@ -270,7 +270,7 @@ mod tests {
     /// A full P1 frame with winter-time timestamps and typical units.
     fn sample_frame() -> [String; 25] {
         [
-            "/ISK5\\2M550E-1012".to_string(),
+            "/ISK5\\TEST-METER-0001".to_string(),
             "".to_string(),
             "1-3:0.2.8(50)".to_string(),
             "0-0:1.0.0(201221010833W)".to_string(),

@@ -17,10 +17,14 @@ parse-error logging), 4 (partial-parsing policy: degrade gracefully),
 5 (DST ambiguity comment in `parse_date`), 6 (hoist the points conversion
 out of the InfluxDB write retry loop), 7 (make the worker-loop error
 contract explicit), 8 (widen the worker's internal channel), 9 (move
-the initial serial port open off the main async context), and 10 (HTTP
-health endpoint) are complete (2026-12-12) and documented in the
-changelog under "plan phase 3". Completed items are removed from the
-lists below; the changelog is the record.
+the initial serial port open off the main async context), 10 (HTTP
+health endpoint), and 11 (privacy audit: the one real identifier in the
+repo — the fixture equipment identifier — is now an obvious dummy) are
+complete (2026-12-12). Items 1 and 3–10 are documented in the changelog
+under "plan phase 3"; item 11 is deliberately not: it changes no
+behaviour, and redacting meter serials from logs was explicitly declined
+(frames are logged and stored as-is). Completed items are removed from
+the lists below; the changelog is the record for the rest.
 
 ## Phase 3: remaining stability and performance improvements
 
@@ -82,27 +86,3 @@ the note under it).
     that a corrupt frame is dropped while the frame behind it still reaches
     the store (mirror `malformed_frame_is_counted_and_skipped` in
     `tests/pipeline.rs`).
-
-### Privacy
-
-- [ ] **11. Audit all tests, fixtures, and docs for real device identifiers
-  and anonymise them.**
-  A P1 telegram carries unique equipment identifiers (OBIS `0-0:96.1.1`
-  electricity meter serial, `0-1:96.1.0` gas meter serial — hex-encoded
-  ASCII) plus consumption data that reveals household activity. None of
-  this belongs in the repo if it is ever made public.
-  - Grep the whole repo (tests, fixtures, docs, comments, example
-  telegrams) for the real identifiers — both the decoded serials and their
-  hex-ASCII forms (e.g. `4530303...`, `4730303...` from the 2026-12-12
-  capture) — and replace any hits with obvious dummies.
-  - Quick audit done 2026-12-12: current fixtures already use `123456`
-    (`src/dsmrlib/parser.rs:181,200,302`, `tests/pipeline.rs:87`); re-verify
-    whenever new frame fixtures are added (item 2's checksum work will add
-    some — use synthetic serials there, not the real capture).
-  - Check the captured telegrams themselves: `docs/` must never contain a
-    raw capture; the 2026-12-12 capture lives in gitignored
-    `.claude/captures/` (and `/tmp/p1_capture.txt` on the Pi) — keep it
-    that way or redact serials before ever committing one.
-  - Also worth a look: `energise.log` on the Pi may contain frames with
-    real identifiers if frames are ever logged at info/debug level; decide
-    whether log output should redact `0-0:96.1.1`/`0-1:96.1.0` values.
