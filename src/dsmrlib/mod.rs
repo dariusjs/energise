@@ -49,6 +49,11 @@ impl DsmrClient {
     /// The reader thread's JoinHandle is kept so any reader failure can be
     /// reported; serial-port errors are handled by the reader itself.
     ///
+    /// This function has **no error path** (plan phase 3, item 9): the
+    /// initial serial open happens inside the reader thread, which retries
+    /// a failed open on its `REOPEN_DELAY` loop, so a Pi that boots before
+    /// the USB meter enumerates still collects once the device appears.
+    ///
     /// `shutdown` is the graceful-shutdown flag set by main's signal
     /// watcher (SIGTERM/SIGINT): the reader checks it between frames and
     /// stops, which lets the worker drain the already-queued frames before
@@ -62,29 +67,26 @@ impl DsmrClient {
         store: &worker::InfluxDbStore,
         shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
         last_frame_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) {
         let (sender, receiver) = std::sync::mpsc::sync_channel(CHANNEL_CAPACITY);
-        // Opening errors propagate to main.rs.
-        let port = serial::open_port(&self.serial_device)?;
-        // Wrap it so std::io::Lines can read it.
-        let reader = std::io::BufReader::new(port);
-        let lines = serial::lines_reader(reader);
-        // Pass the device name so the reader can reopen the port on a
-        // transient read error instead of unwinding.
+        // The reader thread opens the serial port itself (plan phase 3,
+        // item 9): open_port can block up to its 1s timeout on a wedged
+        // USB device, and doing it here would stall the async context —
+        // and a failed initial open used to propagate out of stream() to
+        // main's exit-0 "Streaming stopped" arm, a silent failure. The
+        // reader retries a failed open on its REOPEN_DELAY loop instead.
         let handle = std::thread::spawn(move || {
-            serial::get_meter_data(lines, sender, &self.serial_device, shutdown, last_frame_ms)
+            serial::get_meter_data(&self.serial_device, sender, shutdown, last_frame_ms)
         });
         // Run the worker loop, then join the reader thread so its result is
         // reported instead of vanishing (per plan 1.3). The worker loop has
         // no error path (plan phase 3, item 7): store errors are logged,
-        // counted, and skipped inside run(), so this always completes — the
-        // only error stream() can return is the initial port open above.
+        // counted, and skipped inside run(), so this always completes.
         worker::run(receiver, store).await;
         match handle.join() {
             Ok(_) => info!("Reader thread finished"),
             Err(_) => error!("Reader thread panicked"),
         }
-        Ok(())
     }
 }
 

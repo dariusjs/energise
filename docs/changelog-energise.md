@@ -113,6 +113,42 @@ reliability plan ([plan.md](../plan.md)).
   counter rose). Existing parser/points/worker/pipeline fixtures updated
   for the `Option` fields.
 
+#### Move the initial serial port open off the main async context (Phase 3.9)
+
+- `DsmrClient::stream` (`src/dsmrlib/mod.rs`) called `serial::open_port` on
+  the main async context before spawning the reader thread. `open_port` can
+  block up to its 1s timeout on a wedged USB device, stalling startup — and
+  a failed initial open returned `Err` from `stream()`, which `main.rs`
+  logged ("Streaming stopped") but exited **0** on: systemd's
+  `Restart=on-failure` ignores exit 0, so a Pi that boots before the USB
+  meter enumerates died silently and never collected (the same exit-0
+  shape as the Phase 3.1 deviation).
+- Plan item 9's option (a): the reader thread now opens the port itself.
+  `get_meter_data` (`src/dsmrlib/serial.rs`) takes the device name instead
+  of a pre-opened reader and runs the initial open on the reader thread,
+  retrying on the existing `REOPEN_DELAY` loop — the same machinery the
+  reopen closure already uses after a read error — so a boot-race Pi starts
+  collecting as soon as the meter enumerates. The shutdown flag is checked
+  between attempts, so `systemctl stop` during the boot race still works.
+  The fail-fast property that remains is `open_port`'s bounded timeout:
+  the open attempt never hangs the runtime, it just moves off it.
+- `stream()` therefore has no error path: it returns `()` instead of
+  `Result`, encoding the contract in the type system (the same treatment as
+  `worker::run` in Phase 3.7). `main.rs` drops the now-unreachable
+  "Streaming stopped" arm — the exit-0 silent-failure path — and logs
+  "Streaming ended" when the worker loop finishes.
+- The heartbeat/watchdog backstop still applies: if the device *never*
+  appears, the reader keeps retrying (one error log per failed attempt,
+  like the existing reopen-failure path), the process stays alive but
+  collects nothing, and the heartbeat file goes stale for the external
+  watchdog to act on.
+- Test: `test_initial_open_failure_retries_until_shutdown` — a device path
+  that never exists (every open fails immediately) and a thread that sets
+  the shutdown flag half a `REOPEN_DELAY` in: the reader logs, sleeps
+  `REOPEN_DELAY`, retries, and stops on the flag instead of exiting or
+  propagating; the elapsed-time assertion pins that it retried rather than
+  giving up on the first failure.
+
 ### Changed (plan phase 3)
 
 #### Comment the DST ambiguity handling in `parse_date` (Phase 3.5)
@@ -227,11 +263,12 @@ reliability plan ([plan.md](../plan.md)).
 
 - `cargo fmt` — clean
 - `cargo clippy --all-targets --all-features -- -D warnings` — clean
-- `cargo test` — 24 unit tests + 4 integration tests passed, 0 failed. The
+- `cargo test` — 25 unit tests + 4 integration tests passed, 0 failed. The
   unit-test count rose from 22 to 23 with Phase 3.5's
-  `test_fall_back_hour_is_unambiguous_with_the_suffix` and to 24 with
-  Phase 3.7's `store_error_is_counted_and_collection_continues`; Phase 3.6
-  and 3.8 are structural/capacity changes and added no test.
+  `test_fall_back_hour_is_unambiguous_with_the_suffix`, to 24 with Phase
+  3.7's `store_error_is_counted_and_collection_continues`, and to 25 with
+  Phase 3.9's `test_initial_open_failure_retries_until_shutdown`; Phase
+  3.6 and 3.8 are structural/capacity changes and added no test.
 
 ## 0.4.1
 

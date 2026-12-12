@@ -59,8 +59,9 @@ async fn main() {
                 serial_device,
                 influx_db: client.clone(),
             };
-            // The worker loop stores frames; errors from the serial port
-            // or InfluxDB are logged here.
+            // The worker loop stores frames; serial-port and InfluxDB
+            // errors are logged where they happen (the reader thread and
+            // the store), not here.
             let store = dsmrlib::worker::InfluxDbStore::new(client);
             // Graceful shutdown: a watcher task waits for SIGTERM/SIGINT
             // and sets the flag; stream() lets the reader stop and the
@@ -82,12 +83,13 @@ async fn main() {
             } else {
                 info!("HEARTBEAT_FILE not set: health-check file disabled");
             }
-            match dsmr_client.stream(&store, shutdown, last_frame_ms).await {
-                // Log when streaming ended so the stop is visible instead
-                // of silent.
-                Ok(_) => info!("Streaming ended"),
-                Err(e) => error!("Streaming stopped: {}", e),
-            }
+            // stream() has no error path (plan phase 3, item 9): the
+            // initial serial open happens on the reader thread, which
+            // retries a failed open there, so streaming ends only when the
+            // reader disconnects. Log the end so the stop is visible
+            // instead of silent.
+            dsmr_client.stream(&store, shutdown, last_frame_ms).await;
+            info!("Streaming ended");
         }
         // Exit non-zero: systemd's `Restart=on-failure` only restarts on a
         // non-zero exit, so returning normally here would leave the service

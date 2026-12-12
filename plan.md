@@ -16,10 +16,11 @@ Phase 3 items 1 (bounded InfluxDB startup retry), 3 (rate-limit
 parse-error logging), 4 (partial-parsing policy: degrade gracefully),
 5 (DST ambiguity comment in `parse_date`), 6 (hoist the points conversion
 out of the InfluxDB write retry loop), 7 (make the worker-loop error
-contract explicit), and 8 (widen the worker's internal channel) are
-complete (2026-12-12) and documented in the changelog under "plan phase
-3". Completed items are removed from the lists below; the changelog is
-the record.
+contract explicit), 8 (widen the worker's internal channel), and 9 (move
+the initial serial port open off the main async context) are complete
+(2026-12-12) and documented in the changelog under "plan phase 3".
+Completed items are removed from the lists below; the changelog is the
+record.
 
 ## Phase 3: remaining stability and performance improvements
 
@@ -81,20 +82,6 @@ the note under it).
     that a corrupt frame is dropped while the frame behind it still reaches
     the store (mirror `malformed_frame_is_counted_and_skipped` in
     `tests/pipeline.rs`).
-
-### Performance (minor — at ~1 frame/sec none of this is urgent)
-
-- [ ] **9. Move the initial serial port open off the main async context.**
-  `DsmrClient::stream` (`src/dsmrlib/mod.rs`) calls `serial::open_port` on the
-  main context before spawning the reader thread. `open_port` can block up to
-  its 1s timeout on a wedged USB device, stalling startup.
-  - Spawn the reader thread first and open the port inside the thread (the
-    reopen closure already does exactly this), or use
-    `tokio::task::spawn_blocking` for the open.
-  - Keep the fail-fast behaviour: if the *initial* open fails, the reader
-    thread should retry on its existing `REOPEN_DELAY` loop rather than
-    exiting, so a Pi that boots before the USB meter enumerates still
-    collects.
 
 ### Health endpoint
 
