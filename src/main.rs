@@ -1,4 +1,5 @@
 mod dsmrlib;
+mod health;
 mod heartbeat;
 mod influx_wrapper;
 use log::{error, info};
@@ -82,6 +83,33 @@ async fn main() {
                 );
             } else {
                 info!("HEARTBEAT_FILE not set: health-check file disabled");
+            }
+            // Health endpoint (plan phase 3, item 10): an HTTP probe
+            // reporting serial freshness and InfluxDB state, so a watchdog
+            // can tell "alive" from "actually collecting and storing".
+            // The heartbeat file stays for existing deployments; this is
+            // the richer signal. A bind failure or an unparseable max-age
+            // is logged and the endpoint skipped or defaulted —
+            // collection never depends on the health endpoint.
+            let health_addr =
+                env::var("HEALTH_ADDR").unwrap_or_else(|_| health::DEFAULT_ADDR.to_string());
+            let health_max_age = match env::var("HEALTH_MAX_AGE_SECS") {
+                Ok(value) => value.parse().unwrap_or_else(|_| {
+                    error!(
+                        "HEALTH_MAX_AGE_SECS is not a number: {} — using {}",
+                        value,
+                        health::DEFAULT_MAX_AGE_SECS
+                    );
+                    health::DEFAULT_MAX_AGE_SECS
+                }),
+                Err(_) => health::DEFAULT_MAX_AGE_SECS,
+            };
+            match health::spawn(&health_addr, health_max_age, last_frame_ms.clone()).await {
+                Ok(addr) => info!("Health endpoint listening on http://{}/health", addr),
+                Err(e) => error!(
+                    "Health endpoint could not bind {}: {} — continuing without it",
+                    health_addr, e
+                ),
             }
             // stream() has no error path (plan phase 3, item 9): the
             // initial serial open happens on the reader thread, which

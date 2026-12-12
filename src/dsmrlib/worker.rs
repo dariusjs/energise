@@ -3,7 +3,7 @@ use super::points::usage_to_points;
 use super::should_log_repeated_error;
 use influx_db_client::Precision;
 use std::error::Error;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Frame-loss counters (silent-failure risk: "no visibility into frame
@@ -17,6 +17,15 @@ use std::time::Duration;
 pub static FRAMES_RECEIVED: AtomicU64 = AtomicU64::new(0);
 pub static FRAMES_SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub static STORE_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// Last known InfluxDB write state, for the health endpoint (plan phase
+/// 3, item 10): `true` after a successful write, `false` once a write
+/// exhausts its retries. Intermediate retry failures leave it unchanged —
+/// it reflects the last *settled* outcome. Starts `false`, so a process
+/// stuck before its first successful write reports the store as down.
+/// Unlike the counters above it is a state flag, not a tally: the health
+/// endpoint reads it directly rather than summarising it at exit.
+pub static INFLUXDB_OK: AtomicBool = AtomicBool::new(false);
 
 /// Exponential-backoff bounds for retrying an InfluxDB write. The delay
 /// starts at `WRITE_RETRY_START` and doubles each failure, capped at
@@ -177,9 +186,18 @@ impl Storage for InfluxDbStore {
                 .write_points(&points, Some(Precision::Nanoseconds), None)
                 .await
             {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    // The store is working: flip the health flag (plan
+                    // phase 3, item 10) before returning.
+                    INFLUXDB_OK.store(true, Ordering::Relaxed);
+                    return Ok(());
+                }
                 Err(e) => {
                     if attempt == WRITE_MAX_ATTEMPTS {
+                        // The write never settled: flip the health flag
+                        // (plan phase 3, item 10) so the health endpoint
+                        // reports the store as down.
+                        INFLUXDB_OK.store(false, Ordering::Relaxed);
                         let skipped = FRAMES_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
                         log::error!(
                             "Giving up on this frame after {} write attempts, skipping ({} frames skipped so far): {}",

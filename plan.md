@@ -16,11 +16,11 @@ Phase 3 items 1 (bounded InfluxDB startup retry), 3 (rate-limit
 parse-error logging), 4 (partial-parsing policy: degrade gracefully),
 5 (DST ambiguity comment in `parse_date`), 6 (hoist the points conversion
 out of the InfluxDB write retry loop), 7 (make the worker-loop error
-contract explicit), 8 (widen the worker's internal channel), and 9 (move
-the initial serial port open off the main async context) are complete
-(2026-12-12) and documented in the changelog under "plan phase 3".
-Completed items are removed from the lists below; the changelog is the
-record.
+contract explicit), 8 (widen the worker's internal channel), 9 (move
+the initial serial port open off the main async context), and 10 (HTTP
+health endpoint) are complete (2026-12-12) and documented in the
+changelog under "plan phase 3". Completed items are removed from the
+lists below; the changelog is the record.
 
 ## Phase 3: remaining stability and performance improvements
 
@@ -82,35 +82,6 @@ the note under it).
     that a corrupt frame is dropped while the frame behind it still reaches
     the store (mirror `malformed_frame_is_counted_and_skipped` in
     `tests/pipeline.rs`).
-
-### Health endpoint
-
-- [ ] **10. Add an HTTP health endpoint reporting both serial freshness and InfluxDB state.**
-  The heartbeat *file* only proves the reader thread is running — it stays
-  fresh even when the process is alive-but-useless (e.g. stuck retrying
-  InfluxDB at boot, item 1). An HTTP endpoint lets a watchdog distinguish
-  "alive" from "actually collecting and storing".
-  - Spawn a minimal HTTP server (e.g. `axum` or raw `tokio::net::TcpListener`
-    to avoid a heavy dep) in `main`, bound to a configurable address
-    (`HEALTH_ADDR`, default `127.0.0.1:8080`); serve `GET /health`.
-  - Response body: JSON with (a) `last_frame_age_secs` (now − the
-    `last_frame_ms` atomic the reader already stamps), (b) `influxdb_ok`
-    (a boolean fed by the InfluxDB connect/store code — e.g. an
-    `Arc<AtomicBool>` set true after a successful write), (c) the existing
-    counters (`FRAMES_RECEIVED`, `FRAMES_SKIPPED`, `PARSE_ERRORS`).
-  - Return HTTP 200 when the last frame is younger than a threshold
-    (`HEALTH_MAX_AGE_SECS`, default 15s), 503 otherwise — a watchdog can
-    then just probe the status code. The heartbeat file stays as-is for
-    existing deployments; document both.
-  - Wire it into the bounded-startup-retry fix (completed 2026-12-12): once
-    startup retries are bounded, the endpoint is what makes the failure
-    *observable* if the budget is ever raised instead of exiting.
-  - Test: bind an ephemeral port (`0`), probe with `reqwest` against a mock
-    store and a fake reader stamp, assert 200 → stale → 503; add the test
-    to `tests/pipeline.rs`.
-  - Note for the unit file on the Pi: if the watchdog switches to probing
-    this endpoint, `HEARTBEAT_FILE` becomes optional, but keep the file
-    writer until all deployments have migrated.
 
 ### Privacy
 

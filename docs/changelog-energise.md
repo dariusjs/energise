@@ -9,6 +9,47 @@ removed from the plan; version numbers increment per shipped batch of work.
 Worked on branch `feature/phase3-stability`, 2026-12-12 — Phase 3 of the
 reliability plan ([plan.md](../plan.md)).
 
+### Added (plan phase 3)
+
+#### HTTP health endpoint reporting serial freshness and InfluxDB state (Phase 3.10)
+
+- New module `src/health.rs` (declared in both the lib and the binary,
+  like the other shared modules): a dependency-free HTTP server on a raw
+  `tokio::net::TcpListener` — the plan's suggested alternative to pulling
+  in a web framework — serving `GET /health`. The JSON body is
+  hand-rolled with `format!`: every value is a number or boolean, so no
+  serialiser is needed.
+- Response: HTTP 200 while the last received frame is younger than
+  `HEALTH_MAX_AGE_SECS` (default 15s), 503 otherwise — a watchdog can
+  just probe the status code. The body reports `last_frame_age_secs`
+  (now − the `last_frame_ms` atomic the reader already stamps),
+  `influxdb_ok`, and the loss counters (`frames_received`,
+  `frames_skipped`, `store_errors`, `parse_errors`). Anything other than
+  `GET /health` gets a 404.
+- This closes the gap the heartbeat *file* leaves: the file stays fresh
+  whenever the reader thread runs, even when the process is
+  alive-but-useless (stuck retrying InfluxDB at boot, or a meter that
+  never enumerates). The endpoint distinguishes "alive" from "actually
+  collecting and storing". The heartbeat file writer is unchanged for
+  existing deployments; if a watchdog migrates to probing the endpoint,
+  `HEARTBEAT_FILE` becomes optional — keep the file until all deployments
+  have moved.
+- New `INFLUXDB_OK: AtomicBool` in `src/dsmrlib/worker.rs`, set `true`
+  after a successful write and `false` once a write exhausts its retries
+  (intermediate retry failures leave it unchanged — it reflects the last
+  settled outcome). It starts `false`, so a process stuck before its
+  first successful write reports the store as down.
+- Configuration in `main.rs`: `HEALTH_ADDR` (default `127.0.0.1:8080` —
+  loopback only by default) and `HEALTH_MAX_AGE_SECS` (default 15). A
+  bind failure or an unparseable max-age is logged and the endpoint
+  skipped or defaulted — collection never depends on the health endpoint.
+- Test: `health_endpoint_reports_fresh_then_stale` in `tests/pipeline.rs`
+  — binds an ephemeral port (`0`), probes with `reqwest` (already a
+  dependency): 200 with all body fields while the stamp is fresh, then
+  503 after the stamp is rolled back past the threshold. Counter
+  *values* are not asserted (process-global, parallel tests); the status
+  codes are the contract.
+
 ### Fixed (plan phase 3)
 
 #### Bounded InfluxDB startup retry (Phase 3.1)
@@ -263,12 +304,14 @@ reliability plan ([plan.md](../plan.md)).
 
 - `cargo fmt` — clean
 - `cargo clippy --all-targets --all-features -- -D warnings` — clean
-- `cargo test` — 25 unit tests + 4 integration tests passed, 0 failed. The
+- `cargo test` — 25 unit tests + 5 integration tests passed, 0 failed. The
   unit-test count rose from 22 to 23 with Phase 3.5's
   `test_fall_back_hour_is_unambiguous_with_the_suffix`, to 24 with Phase
   3.7's `store_error_is_counted_and_collection_continues`, and to 25 with
   Phase 3.9's `test_initial_open_failure_retries_until_shutdown`; Phase
-  3.6 and 3.8 are structural/capacity changes and added no test.
+  3.6 and 3.8 are structural/capacity changes and added no test. The
+  integration-test count rose from 4 to 5 with Phase 3.10's
+  `health_endpoint_reports_fresh_then_stale`.
 
 ## 0.4.1
 

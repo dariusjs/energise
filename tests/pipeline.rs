@@ -22,6 +22,8 @@
 use energise::dsmrlib::parser::{MISSING_RECORDS, Measurement, Reading, UsageData};
 use energise::dsmrlib::serial;
 use energise::dsmrlib::worker;
+use energise::health;
+use energise::heartbeat;
 use std::collections::VecDeque;
 use std::error::Error;
 use std::sync::Arc;
@@ -348,4 +350,58 @@ async fn frame_missing_optional_records_still_reaches_store() {
         MISSING_RECORDS.load(Ordering::Relaxed) > missing_before,
         "the missing gas record should have incremented MISSING_RECORDS"
     );
+}
+
+/// Health endpoint (plan phase 3, item 10): the endpoint answers 200
+/// while the last frame is fresh and 503 once it goes stale, so a
+/// watchdog can just probe the status code. Binds an ephemeral port and
+/// probes with reqwest, as the plan suggests.
+#[tokio::test]
+async fn health_endpoint_reports_fresh_then_stale() {
+    // A fresh stamp (process-now): the endpoint must answer 200.
+    let last_frame_ms = Arc::new(AtomicU64::new(heartbeat::now_ms()));
+    // Port 0: the OS picks a free ephemeral port, so the test never
+    // collides with a real deployment on 8080.
+    let addr = health::spawn(
+        "127.0.0.1:0",
+        health::DEFAULT_MAX_AGE_SECS,
+        last_frame_ms.clone(),
+    )
+    .await
+    .expect("the health endpoint should bind an ephemeral port");
+
+    let resp = reqwest::get(format!("http://{}/health", addr))
+        .await
+        .expect("the health probe should reach the endpoint");
+    assert_eq!(resp.status(), 200, "a fresh last frame should be healthy");
+    let body = resp.text().await.unwrap();
+    // The body reports the freshness, store state, and counters a
+    // watchdog needs. Values are not asserted: the counters are
+    // process-global and the other tests in this file run in parallel.
+    for key in [
+        "last_frame_age_secs",
+        "influxdb_ok",
+        "frames_received",
+        "frames_skipped",
+        "store_errors",
+        "parse_errors",
+    ] {
+        assert!(
+            body.contains(key),
+            "the body should report {}: {}",
+            key,
+            body
+        );
+    }
+
+    // Now stale: roll the stamp back past the 15s threshold — the
+    // endpoint must answer 503.
+    last_frame_ms.store(
+        heartbeat::now_ms().saturating_sub(60_000),
+        Ordering::Relaxed,
+    );
+    let resp = reqwest::get(format!("http://{}/health", addr))
+        .await
+        .expect("the health probe should reach the endpoint");
+    assert_eq!(resp.status(), 503, "a stale last frame should be unhealthy");
 }
