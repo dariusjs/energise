@@ -13,13 +13,17 @@
 //!    the test asserts the recorded `UsageData` is valid.
 //!
 //! Failure-path cases included: a read error that reopens and resumes
-//! collection, and a malformed frame that is counted and skipped without
-//! stopping the valid frames behind it. CI runs these on every push via
+//! collection, a malformed frame that is counted and skipped without
+//! stopping the valid frames behind it, and a frame missing only optional
+//! records, which still reaches the store with those readings degraded
+//! to `None` (plan phase 3, item 4). CI runs these on every push via
 //! `cargo test`.
 
-use energise::dsmrlib::parser::{Measurement, Reading, UsageData};
+use energise::dsmrlib::parser::{MISSING_RECORDS, Measurement, Reading, UsageData};
 use energise::dsmrlib::serial;
 use energise::dsmrlib::worker;
+use energise::health;
+use energise::heartbeat;
 use std::collections::VecDeque;
 use std::error::Error;
 use std::sync::Arc;
@@ -176,7 +180,7 @@ fn start_pipeline(
     let store = Arc::new(MockStore::default());
     let worker_store = store.clone();
     let worker = tokio::spawn(async move {
-        worker::run(receiver, worker_store.as_ref()).await.unwrap();
+        worker::run(receiver, worker_store.as_ref()).await;
     });
     (store, shutdown, last_frame_ms, reader_thread, worker)
 }
@@ -208,10 +212,10 @@ async fn fake_serial_frames_become_valid_usage_data() {
     );
     assert_eq!(
         stored[0].gas_reading,
-        Reading::Measurement(Measurement {
+        Some(Reading::Measurement(Measurement {
             value: 3799.479,
             unit: "m3".to_string()
-        })
+        }))
     );
     // Frame 2 values — distinct, so both frames arrived in order.
     assert_eq!(
@@ -223,10 +227,10 @@ async fn fake_serial_frames_become_valid_usage_data() {
     );
     assert_eq!(
         stored[1].gas_reading,
-        Reading::Measurement(Measurement {
+        Some(Reading::Measurement(Measurement {
             value: 3800.000,
             unit: "m3".to_string()
-        })
+        }))
     );
     // The health-check timestamp was stamped by the reader.
     assert!(
@@ -308,4 +312,96 @@ async fn malformed_frame_is_counted_and_skipped() {
         serial::PARSE_ERRORS.load(Ordering::Relaxed) > parse_errors_before,
         "the malformed frame should have incremented PARSE_ERRORS"
     );
+}
+
+/// Degradation path (plan phase 3, item 4): a frame missing only optional
+/// records (here the gas record) still reaches the store, with the missing
+/// readings degraded to `None` and counted in MISSING_RECORDS — one
+/// disappearing record must not take the electricity data with it.
+#[tokio::test]
+async fn frame_missing_optional_records_still_reaches_store() {
+    let missing_before = MISSING_RECORDS.load(Ordering::Relaxed);
+    let mut lines = frame_one();
+    lines.retain(|line| !line.starts_with("0-1:24.2.1"));
+    let (store, shutdown, _last_frame_ms, reader_thread, worker) =
+        start_pipeline(FakeReader::new(lines), failing_reopen());
+
+    wait_for_frames(&store, 1).await;
+    shutdown.store(true, Ordering::SeqCst);
+    reader_thread.join().unwrap().unwrap();
+    worker.await.unwrap();
+
+    let stored = store.stored.lock().unwrap();
+    assert_eq!(stored.len(), 1, "the partial frame should be stored");
+    // The required records survive intact.
+    assert_eq!(
+        stored[0].power_receiving,
+        Reading::Measurement(Measurement {
+            value: 0.229,
+            unit: "kW".to_string()
+        })
+    );
+    // The missing gas record (and its timestamp) degrade to None.
+    assert!(stored[0].gas_reading.is_none());
+    assert!(stored[0].gas_timestamp.is_none());
+    // The missing-record counter rose. Delta-based because the counter is
+    // process-global and tests run in parallel.
+    assert!(
+        MISSING_RECORDS.load(Ordering::Relaxed) > missing_before,
+        "the missing gas record should have incremented MISSING_RECORDS"
+    );
+}
+
+/// Health endpoint (plan phase 3, item 10): the endpoint answers 200
+/// while the last frame is fresh and 503 once it goes stale, so a
+/// watchdog can just probe the status code. Binds an ephemeral port and
+/// probes with reqwest, as the plan suggests.
+#[tokio::test]
+async fn health_endpoint_reports_fresh_then_stale() {
+    // A fresh stamp (process-now): the endpoint must answer 200.
+    let last_frame_ms = Arc::new(AtomicU64::new(heartbeat::now_ms()));
+    // Port 0: the OS picks a free ephemeral port, so the test never
+    // collides with a real deployment on 8080.
+    let addr = health::spawn(
+        "127.0.0.1:0",
+        health::DEFAULT_MAX_AGE_SECS,
+        last_frame_ms.clone(),
+    )
+    .await
+    .expect("the health endpoint should bind an ephemeral port");
+
+    let resp = reqwest::get(format!("http://{}/health", addr))
+        .await
+        .expect("the health probe should reach the endpoint");
+    assert_eq!(resp.status(), 200, "a fresh last frame should be healthy");
+    let body = resp.text().await.unwrap();
+    // The body reports the freshness, store state, and counters a
+    // watchdog needs. Values are not asserted: the counters are
+    // process-global and the other tests in this file run in parallel.
+    for key in [
+        "last_frame_age_secs",
+        "influxdb_ok",
+        "frames_received",
+        "frames_skipped",
+        "store_errors",
+        "parse_errors",
+    ] {
+        assert!(
+            body.contains(key),
+            "the body should report {}: {}",
+            key,
+            body
+        );
+    }
+
+    // Now stale: roll the stamp back past the 15s threshold — the
+    // endpoint must answer 503.
+    last_frame_ms.store(
+        heartbeat::now_ms().saturating_sub(60_000),
+        Ordering::Relaxed,
+    );
+    let resp = reqwest::get(format!("http://{}/health", addr))
+        .await
+        .expect("the health probe should reach the endpoint");
+    assert_eq!(resp.status(), 503, "a stale last frame should be unhealthy");
 }

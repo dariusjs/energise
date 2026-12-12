@@ -1,4 +1,5 @@
 use super::parser::UsageData;
+use super::should_log_repeated_error;
 use log::info;
 use serialport::SerialPort;
 use std::io::BufRead;
@@ -9,9 +10,10 @@ use std::time::Duration;
 
 /// Counts P1 messages that failed to deserialise (silent-failure risk:
 /// "parser errors are logged but not counted"). The running total is logged
-/// with each failure and summarised when the reader thread exits, so a meter
-/// firmware change that alters the P1 format shows up as a rising rate of
-/// lost frames rather than anonymous error lines.
+/// with the first few failures and then sampled (see
+/// `should_log_repeated_error`) and summarised when the reader thread exits,
+/// so a meter firmware change that alters the P1 format shows up as a rising
+/// rate of lost frames rather than anonymous error lines.
 pub static PARSE_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 const BAUD_RATE: u32 = 115_200;
@@ -21,8 +23,10 @@ const REOPEN_DELAY: u64 = 500;
 /// Open the serial device with the settings P1 meters expect.
 ///
 /// A transient USB disconnect can surface here as an io::Error (e.g.
-/// BrokenPipe or NotFound). get_meter_data calls this to reopen the port
-/// after a read error, so a transient disconnect doesn't permanently end
+/// BrokenPipe or NotFound). get_meter_data calls this for the initial
+/// open (on the reader thread, retrying on failure — plan phase 3,
+/// item 9) and to reopen the port after a read error, so neither a late
+/// enumerating meter nor a transient disconnect permanently ends
 /// collection.
 pub fn open_port(device: &str) -> Result<Box<dyn SerialPort>, std::io::Error> {
     let port = serialport::new(device, BAUD_RATE)
@@ -134,11 +138,15 @@ where
             Ok(r) => r,
             Err(e) => {
                 let total = PARSE_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
-                log::error!(
-                    "Failure to deserialise p1 message ({} parse errors so far): {}",
-                    total,
-                    e
-                );
+                // Rate-limited: first few in full, then every 100th, each
+                // noting the running total (see `should_log_repeated_error`).
+                if should_log_repeated_error(total) {
+                    log::error!(
+                        "Failure to deserialise p1 message ({} parse errors so far): {}",
+                        total,
+                        e
+                    );
+                }
                 continue;
             }
         };
@@ -158,21 +166,60 @@ where
     if parse_errors > 0 {
         log::error!("Reader thread finished with {} parse errors", parse_errors);
     }
+    // Missing optional records are partial data loss rather than frame
+    // loss: warn, not error — but still summarise so the degradation is
+    // visible at exit (plan phase 3, item 4).
+    let missing_records = super::parser::MISSING_RECORDS.load(Ordering::Relaxed);
+    if missing_records > 0 {
+        log::warn!(
+            "Reader thread finished with {} missing optional records",
+            missing_records
+        );
+    }
     Ok(())
 }
 
-/// The reader thread: keeps collecting frames from the serial port and
-/// sends each deserialised record to the writer, reopening the port on a
-/// transient read error so a USB disconnect doesn't permanently end
+/// The reader thread: opens the serial port, then keeps collecting frames
+/// and sends each deserialised record to the writer, reopening the port on
+/// a transient read error so a USB disconnect doesn't permanently end
 /// collection. Thin wrapper around the generic `read_frames` core.
+///
+/// The *initial* open happens here, on the reader thread — not on the
+/// caller's async context (plan phase 3, item 9): `open_port` can block up
+/// to its 1s timeout on a wedged USB device, and a failed initial open
+/// used to propagate out of `stream()` to an exit-0 log line — a silent
+/// failure. Now a failed open is retried on the `REOPEN_DELAY` loop, so a
+/// Pi that boots before the USB meter enumerates still collects once the
+/// device appears; the shutdown flag is checked between attempts so
+/// `systemctl stop` during the boot race still works.
 pub fn get_meter_data(
-    reader: std::io::Lines<BufReader<Box<dyn SerialPort>>>,
-    sender: SyncSender<UsageData>,
     device: &str,
+    sender: SyncSender<UsageData>,
     shutdown: std::sync::Arc<AtomicBool>,
     last_frame_ms: std::sync::Arc<AtomicU64>,
 ) -> Result<(), std::io::Error> {
     info!("Reading meter data");
+    // Initial open, retried on the REOPEN_DELAY loop (plan phase 3,
+    // item 9) — the same machinery the reopen closure below uses after a
+    // read error. Each failed attempt is logged and retried; the loop ends
+    // at the first successful open or when shutdown is requested.
+    let reader = loop {
+        if shutdown.load(Ordering::Relaxed) {
+            info!("Shutdown requested before the serial port opened: reader thread stopping");
+            return Ok(());
+        }
+        match open_port(device) {
+            Ok(port) => break lines_reader(BufReader::new(port)),
+            Err(e) => {
+                log::error!(
+                    "Serial port open failed: {} — retrying in {}ms",
+                    e,
+                    REOPEN_DELAY
+                );
+                std::thread::sleep(Duration::from_millis(REOPEN_DELAY));
+            }
+        }
+    };
     read_frames(
         reader,
         sender,
@@ -272,5 +319,45 @@ mod tests {
         ]);
         let result = collect_frame(reader);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_initial_open_failure_retries_until_shutdown() {
+        // Plan phase 3, item 9: a failed *initial* open — e.g. a Pi that
+        // boots before the USB meter enumerates — must not end collection
+        // or propagate: the reader thread retries on the REOPEN_DELAY loop
+        // until the device appears or shutdown is requested.
+        let (sender, _receiver) = std::sync::mpsc::sync_channel(1);
+        let shutdown = std::sync::Arc::new(AtomicBool::new(false));
+        let last_frame_ms = std::sync::Arc::new(AtomicU64::new(0));
+        // Set the shutdown flag half a REOPEN_DELAY after the loop's first
+        // failed attempt, so the retry loop observes it on its next
+        // iteration rather than on the first check.
+        let shutdown_for_thread = shutdown.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(REOPEN_DELAY / 2));
+            shutdown_for_thread.store(true, Ordering::SeqCst);
+        });
+        let start = std::time::Instant::now();
+        // A device path that never exists: every open attempt fails
+        // immediately (NotFound), so the loop logs, sleeps REOPEN_DELAY,
+        // and retries — then stops when it sees the shutdown flag.
+        let result = get_meter_data(
+            "/dev/nonexistent-energise-test",
+            sender,
+            shutdown,
+            last_frame_ms,
+        );
+        assert!(
+            result.is_ok(),
+            "a failed initial open must not propagate — the reader retries"
+        );
+        // At least one retry cycle (a REOPEN_DELAY sleep) must have
+        // elapsed: the loop gave the device another chance instead of
+        // exiting on the first failure.
+        assert!(
+            start.elapsed() >= Duration::from_millis(REOPEN_DELAY),
+            "the reader should have retried rather than exiting on the first failure"
+        );
     }
 }

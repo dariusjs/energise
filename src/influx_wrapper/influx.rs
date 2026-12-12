@@ -4,7 +4,7 @@ use reqwest::Url;
 use std::env;
 use std::error::Error;
 use std::string::String;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Exponential-backoff bounds for connecting to InfluxDB at startup. The
 /// delay starts at `RETRY_START` and doubles each failure, capped at
@@ -12,6 +12,13 @@ use std::time::Duration;
 /// out without hammering it.
 const RETRY_START: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// Total time budget for the startup connection retries. Retrying forever
+/// keeps the process alive but collecting nothing, and the heartbeat file
+/// is only seeded once the connection succeeds — so a watchdog has nothing
+/// to see. Exiting non-zero once the budget is exhausted lets systemd's
+/// `Restart=on-failure` take over with a fresh process.
+const SETUP_RETRY_BUDGET: Duration = Duration::from_secs(10 * 60);
 
 pub struct InfluxDbClient {
     pub address: String,
@@ -27,13 +34,38 @@ impl InfluxDbClient {
         client.switch_database(&self.database_name);
         // Retry with exponential backoff so a slow-starting or briefly
         // unreachable InfluxDB doesn't end the program. Every failure is
-        // logged so it can be surfaced; systemd restarts the binary as a
-        // backstop for failures retry can't fix.
+        // logged so it can be surfaced. The retries are bounded by
+        // `SETUP_RETRY_BUDGET`: once exhausted, this returns `Err` so the
+        // process exits non-zero and systemd's `Restart=on-failure` starts a
+        // fresh process instead of this one sitting stuck forever.
         let mut delay = RETRY_START;
+        let started = Instant::now();
+        let mut attempts: u32 = 0;
         loop {
+            attempts += 1;
             match self.ensure_database(&client).await {
                 Ok(()) => return Ok(client),
                 Err(e) => {
+                    let elapsed = started.elapsed();
+                    if retry_budget_exhausted(elapsed, SETUP_RETRY_BUDGET) {
+                        error!(
+                            "Cannot connect to InfluxDB at {}:{}: {} — retry budget of {}s exhausted after {} attempts; giving up so systemd can restart",
+                            self.address,
+                            self.port,
+                            e,
+                            SETUP_RETRY_BUDGET.as_secs(),
+                            attempts
+                        );
+                        return Err(format!(
+                            "InfluxDB at {}:{} unreachable after {} attempts over {}s: {}",
+                            self.address,
+                            self.port,
+                            attempts,
+                            elapsed.as_secs(),
+                            e
+                        )
+                        .into());
+                    }
                     error!(
                         "Cannot connect to InfluxDB at {}:{}: {} — retrying in {}s",
                         self.address,
@@ -72,6 +104,13 @@ pub fn from_env() -> Result<InfluxDbClient, Box<dyn Error>> {
     })
 }
 
+/// Whether the startup retry budget has run out. Extracted as a small
+/// pure function so the boundary is unit-testable without injecting a clock
+/// or spinning a real retry loop.
+fn retry_budget_exhausted(elapsed: Duration, budget: Duration) -> bool {
+    elapsed >= budget
+}
+
 /// Read an environment variable, failing fast when it is missing. The
 /// error message names the variable so the failure is obvious.
 fn get_env_var(key: &str) -> Result<String, Box<dyn Error>> {
@@ -83,7 +122,8 @@ fn get_env_var(key: &str) -> Result<String, Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::get_env_var;
+    use super::{get_env_var, retry_budget_exhausted};
+    use std::time::Duration;
 
     // env::set_var/remove_var are unsafe in edition 2024 and mutating the
     // process environment races with other tests, so this test only covers
@@ -95,5 +135,15 @@ mod tests {
         // fail with a message naming the variable rather than defaulting.
         let err = get_env_var("INFLUX_TEST_MISSING").unwrap_err();
         assert!(err.to_string() == "INFLUX_TEST_MISSING is not set");
+    }
+
+    #[test]
+    fn retry_budget_trips_once_exhausted() {
+        let budget = Duration::from_secs(600);
+        assert!(!retry_budget_exhausted(Duration::from_secs(0), budget));
+        assert!(!retry_budget_exhausted(Duration::from_secs(359), budget));
+        // Trips exactly at the budget, and well past it.
+        assert!(retry_budget_exhausted(Duration::from_secs(600), budget));
+        assert!(retry_budget_exhausted(Duration::from_secs(3600), budget));
     }
 }
