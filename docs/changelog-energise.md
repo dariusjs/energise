@@ -60,13 +60,68 @@ reliability plan ([plan.md](../plan.md)).
   when implemented (cross-referenced in plan.md before removing item 3
   from the plan).
 
+#### Degrade gracefully on missing optional P1 records (Phase 3.4)
+
+- **Decision (the judgment call the plan asked to write down): degrade
+  gracefully.** `deserialise_p1_message` used to be all-or-nothing — one
+  missing or malformed record discarded the whole frame, so if the gas
+  record `0-1:24.2.1` stopped appearing, *all* electricity data was lost
+  with it. Staying strict is defensible for a metering product, but the
+  failure mode here is silent data loss on a feed that is otherwise
+  healthy; the counter-example the plan named (gas record disappears)
+  decided it.
+- The required/optional split, per record:
+  - **Required** (missing or malformed → `DeserialiseError`, frame dropped
+    as a parse error exactly as before): the electricity timestamp
+    `0-0:1.0.0` and both power readings `1-0:1.7.0` / `1-0:2.7.0` — the
+    core electricity data every point needs.
+  - **Optional** (missing → `None`, counted, frame still stored): the four
+    tariff readings `1-0:1.8.1` / `1-0:1.8.2` / `1-0:2.8.1` / `1-0:2.8.2`,
+    the gas record `0-1:24.2.1` and its timestamp, voltage `1-0:32.7.0`,
+    and current `1-0:31.7.0`. `UsageData` fields are now `Option<Reading>`.
+- Partial data loss is visible, not silent: a new `MISSING_RECORDS`
+  counter (`src/dsmrlib/parser.rs`) tracks every missing optional record,
+  logged at `warn!` under the Phase 3.3 rate limit (first 5 in full, then
+  every 100th, each noting the running total) and summarised at `warn!`
+  when the reader thread exits next to the parse-error total. Only the
+  record name is logged — frames carry device identifiers (plan item 11).
+- The `serde_json` round-trip is gone: `deserialise_p1_message` now builds
+  `UsageData` directly from the parsed `HashMap` (required records via
+  `ok_or(DeserialiseError)?`, optionals via a small `optional_record`
+  helper), removing the per-frame serialise→deserialise pass. The
+  `serde`/`serde_json` dependencies and chrono's `serde` feature were
+  dropped from `Cargo.toml` — nothing else used them.
+- `usage_to_points` (`src/dsmrlib/points.rs`) skips missing optional
+  records instead of fabricating values: a missing record contributes no
+  point (never a zero the meter never sent). The gas point is emitted only
+  when the gas reading is present; `create_point` now takes
+  `Option<&Reading>` for its timestamp, so a partial gas record degrades
+  to a point without an explicit timestamp rather than failing.
+- Refactor of the 3.3 helper: `should_log_parse_error` became
+  `should_log_repeated_error(total)` in `src/dsmrlib/mod.rs`
+  (`ERROR_LOG_FIRST`/`ERROR_LOG_EVERY`), shared by the parse-error log in
+  `serial.rs` and the new missing-record notes in `parser.rs`; its
+  boundary test moved with it.
+- Tests: `test_missing_optional_records_degrade_to_none` (required-only
+  frame deserialises, all 8 optionals `None`, counter delta exactly 8),
+  `test_missing_required_record_fails` (power without timestamp →
+  `Err(DeserialiseError("0-0:1.0.0"))`),
+  `test_usage_to_points_skips_missing_optional_records` (6 points, no gas,
+  power intact), and the integration test
+  `frame_missing_optional_records_still_reaches_store` (gas line stripped
+  from a real frame: still stored, `gas_reading == None`, power intact,
+  counter rose). Existing parser/points/worker/pipeline fixtures updated
+  for the `Option` fields.
+
 ### Verification
 
 - `cargo fmt` — clean
 - `cargo clippy --all-targets --all-features -- -D warnings` — clean
-- `cargo test` — 19 unit tests + 3 integration tests passed, 0 failed
-  (up from 18 unit tests; the new test is
-  `test_should_log_parse_error_rate_limits`)
+- `cargo test` — 22 unit tests + 4 integration tests passed, 0 failed
+  (up from 19 unit tests + 3 integration tests: three new unit tests and
+  one new integration test, listed under Phase 3.4 above; the 3.3
+  boundary test moved to `src/dsmrlib/mod.rs` as
+  `test_should_log_repeated_error_rate_limits`)
 
 ## 0.4.1
 

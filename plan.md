@@ -12,10 +12,11 @@ and documented in [docs/changelog-energise.md](docs/changelog-energise.md):
 bounded channel, frame-loss counters, graceful shutdown, heartbeat file, parser
 error tracking, and end-to-end integration tests. See the changelog for details.
 
-Phase 3 items 1 (bounded InfluxDB startup retry) and 3 (rate-limit
-parse-error logging) are complete (2026-12-12) and documented in the
-changelog under "plan phase 3". Completed items are removed from the lists
-below; the changelog is the record.
+Phase 3 items 1 (bounded InfluxDB startup retry), 3 (rate-limit
+parse-error logging), and 4 (partial-parsing policy: degrade gracefully)
+are complete (2026-12-12) and documented in the changelog under
+"plan phase 3". Completed items are removed from the lists below; the
+changelog is the record.
 
 ## Phase 3: remaining stability and performance improvements
 
@@ -77,22 +78,6 @@ the note under it).
     that a corrupt frame is dropped while the frame behind it still reaches
     the store (mirror `malformed_frame_is_counted_and_skipped` in
     `tests/pipeline.rs`).
-
-- [ ] **4. Decide the partial-parsing policy (degrade gracefully vs. stay strict).**
-  `deserialise_p1_message` (`src/dsmrlib/parser.rs`) is all-or-nothing: one
-  missing or malformed record discards the whole frame. If the gas record
-  `0-1:24.2.1` stops appearing, *all* electricity data is lost too.
-  - Preferred direction: make required/optional explicit per record. Electricity
-    timestamp + power readings are required; gas is optional (write electricity
-    points only). Missing optional records are counted (`MISSING_RECORDS`
-    counter or a log line at the existing rate-limit) but not fatal.
-  - This is a judgment call — stricter parsing is defensible — so write the
-    decision down in the changelog either way.
-  - If implemented: replace the `serde_json` round-trip with direct struct
-    construction from the `HashMap` (this also removes the current
-    serialise→deserialise pass on every frame), since partial data no longer
-    maps cleanly onto a fully-required struct; use `Option` fields or
-    per-measurement point lists.
 
 - [ ] **5. Comment the DST ambiguity handling in `parse_date`.**
   `parse_date` (`src/dsmrlib/parser.rs`) uses `.single()` for the

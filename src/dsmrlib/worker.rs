@@ -198,40 +198,40 @@ mod tests {
                 value: 0.0,
                 unit: "kW".to_string(),
             }),
-            electricity_returned_reading_low_tariff: Reading::Measurement(Measurement {
+            electricity_returned_reading_low_tariff: Some(Reading::Measurement(Measurement {
                 value: 0.0,
                 unit: "kWh".to_string(),
-            }),
-            electricity_returned_reading_normal_tariff: Reading::Measurement(Measurement {
+            })),
+            electricity_returned_reading_normal_tariff: Some(Reading::Measurement(Measurement {
                 value: 0.0,
                 unit: "kWh".to_string(),
-            }),
-            electricity_reading_low_tariff: Reading::Measurement(Measurement {
+            })),
+            electricity_reading_low_tariff: Some(Reading::Measurement(Measurement {
                 value: 2134.177,
                 unit: "kWh".to_string(),
-            }),
-            electricity_reading_normal_tariff: Reading::Measurement(Measurement {
+            })),
+            electricity_reading_normal_tariff: Some(Reading::Measurement(Measurement {
                 value: 3448.211,
                 unit: "kWh".to_string(),
-            }),
-            gas_reading: Reading::Measurement(Measurement {
+            })),
+            gas_reading: Some(Reading::Measurement(Measurement {
                 value: 3799.479,
                 unit: "m3".to_string(),
-            }),
-            gas_timestamp: Reading::Timestamp(Timestamp {
+            })),
+            gas_timestamp: Some(Reading::Timestamp(Timestamp {
                 timestamp: chrono::FixedOffset::east_opt(3600)
                     .unwrap()
                     .with_ymd_and_hms(2010, 12, 21, 1, 5, 11)
                     .unwrap(),
-            }),
-            voltage: Reading::Measurement(Measurement {
+            })),
+            voltage: Some(Reading::Measurement(Measurement {
                 value: 236.7,
                 unit: "V".to_string(),
-            }),
-            current: Reading::Measurement(Measurement {
+            })),
+            current: Some(Reading::Measurement(Measurement {
                 value: 1.0,
                 unit: "A".to_string(),
-            }),
+            })),
         }
     }
 

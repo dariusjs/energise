@@ -1,57 +1,115 @@
+use super::should_log_repeated_error;
 use chrono::DateTime;
 use chrono::FixedOffset;
 use chrono::NaiveDateTime;
 use chrono::TimeZone;
-use log::error;
-use serde::{Deserialize, Serialize};
+use log::{error, warn};
 use std::collections::HashMap;
 use std::io::ErrorKind;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A reading from the meter: either a measurement or a timestamp.
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Reading {
     Measurement(Measurement),
     Timestamp(Timestamp),
 }
 
 /// A measurement with a value and its unit, e.g. `2.781*kW`.
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Measurement {
     pub value: f64,
     pub unit: String,
 }
 
 /// A timestamp with a fixed offset for the time zone (CET/CEST).
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Timestamp {
     pub timestamp: DateTime<FixedOffset>,
 }
 
 /// All the readings from one P1 frame that we care about.
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+///
+/// Required/optional policy (plan phase 3, item 4): the electricity
+/// timestamp and both power readings are **required** — a frame missing
+/// any of them fails to deserialise (`DeserialiseError`) and is dropped
+/// as a parse error. Every other record is **optional**: a missing one
+/// degrades to `None` (counted in `MISSING_RECORDS`) and the frame is
+/// still stored, so one disappearing record can no longer take all the
+/// electricity data with it.
+#[derive(Debug, Clone, PartialEq)]
 pub struct UsageData {
-    #[serde(rename(deserialize = "0-0:1.0.0"))]
+    /// Electricity timestamp (0-0:1.0.0) — required; timestamps every
+    /// electricity point.
     pub electricity_timestamp: Reading,
-    #[serde(rename(deserialize = "1-0:1.7.0"))]
+    /// Power receiving (1-0:1.7.0) — required.
     pub power_receiving: Reading,
-    #[serde(rename(deserialize = "1-0:2.7.0"))]
+    /// Power returning (1-0:2.7.0) — required.
     pub power_returning: Reading,
-    #[serde(rename(deserialize = "1-0:2.8.1"))]
-    pub electricity_returned_reading_low_tariff: Reading,
-    #[serde(rename(deserialize = "1-0:2.8.2"))]
-    pub electricity_returned_reading_normal_tariff: Reading,
-    #[serde(rename(deserialize = "1-0:1.8.1"))]
-    pub electricity_reading_low_tariff: Reading,
-    #[serde(rename(deserialize = "1-0:1.8.2"))]
-    pub electricity_reading_normal_tariff: Reading,
-    #[serde(rename(deserialize = "0-1:24.2.1"))]
-    pub gas_reading: Reading,
-    #[serde(rename(deserialize = "gas_timestamp"))]
-    pub gas_timestamp: Reading,
-    #[serde(rename(deserialize = "1-0:32.7.0"))]
-    pub voltage: Reading,
-    #[serde(rename(deserialize = "1-0:31.7.0"))]
-    pub current: Reading,
+    /// Electricity returned, low tariff (1-0:2.8.1) — optional.
+    pub electricity_returned_reading_low_tariff: Option<Reading>,
+    /// Electricity returned, normal tariff (1-0:2.8.2) — optional.
+    pub electricity_returned_reading_normal_tariff: Option<Reading>,
+    /// Electricity reading, low tariff (1-0:1.8.1) — optional.
+    pub electricity_reading_low_tariff: Option<Reading>,
+    /// Electricity reading, normal tariff (1-0:1.8.2) — optional.
+    pub electricity_reading_normal_tariff: Option<Reading>,
+    /// Gas reading (0-1:24.2.1) — optional.
+    pub gas_reading: Option<Reading>,
+    /// Gas timestamp (from the 0-1:24.2.1 record) — optional.
+    pub gas_timestamp: Option<Reading>,
+    /// Voltage (1-0:32.7.0) — optional.
+    pub voltage: Option<Reading>,
+    /// Current (1-0:31.7.0) — optional.
+    pub current: Option<Reading>,
+}
+
+/// Counts optional P1 records missing from frames that still deserialise
+/// (plan phase 3, item 4): the gas record and its timestamp, the tariff
+/// readings, voltage, and current. A record that stops appearing degrades
+/// those readings to `None` instead of discarding the whole frame, so this
+/// counter makes the partial data loss visible: rate-limited `warn!` lines
+/// while running, summarised when the reader thread exits.
+pub static MISSING_RECORDS: AtomicU64 = AtomicU64::new(0);
+
+/// Why a frame could not be deserialised: a **required** record (the
+/// electricity timestamp or a power reading) was missing or malformed.
+/// Optional records degrade to `None` instead (see `MISSING_RECORDS`), so
+/// this only fires when the frame lacks the core electricity data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeserialiseError(pub &'static str);
+
+impl std::fmt::Display for DeserialiseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "required record {} missing or malformed", self.0)
+    }
+}
+
+impl std::error::Error for DeserialiseError {}
+
+/// Note one missing optional record: increment `MISSING_RECORDS` and log
+/// at the shared rate limit (first `ERROR_LOG_FIRST` in full, then every
+/// `ERROR_LOG_EVERY`th), each noting the running total. Only the record
+/// name is logged — frames carry device identifiers (plan item 11), so
+/// the log must never include frame content.
+fn note_missing_record(name: &str) {
+    let total = MISSING_RECORDS.fetch_add(1, Ordering::Relaxed) + 1;
+    if should_log_repeated_error(total) {
+        warn!(
+            "Optional record {} missing from frame ({} missing optional records so far)",
+            name, total
+        );
+    }
+}
+
+/// Pull an optional record from the parsed hash, noting it in
+/// `MISSING_RECORDS` (counter + rate-limited log) when absent.
+fn optional_record(hash: &mut HashMap<&str, Reading>, name: &'static str) -> Option<Reading> {
+    if let Some(reading) = hash.remove(name) {
+        return Some(reading);
+    }
+    note_missing_record(name);
+    None
 }
 
 /// Parse a P1 timestamp: `YYMMDDHHMMSS` plus a `S`/`W` time-zone suffix.
@@ -92,7 +150,12 @@ pub fn parse_date(date: &str) -> Result<DateTime<FixedOffset>, ErrorKind> {
 /// measurements are `value*unit`, e.g. `00.229*kW`.
 /// The gas record is the exception: it carries a timestamp and a reading
 /// in the same line, e.g. `(101221010511W)(03799.479*m3)`.
-pub fn deserialise_p1_message(message: &[String]) -> Result<UsageData, serde_json::Error> {
+///
+/// Builds `UsageData` directly from the parsed records — no serde
+/// round-trip. Required records (electricity timestamp, power readings)
+/// must be present or the frame is a `DeserialiseError`; optional records
+/// degrade to `None` and are counted in `MISSING_RECORDS`.
+pub fn deserialise_p1_message(message: &[String]) -> Result<UsageData, DeserialiseError> {
     let mut hash: HashMap<&str, Reading> = HashMap::new();
 
     for line in message.iter() {
@@ -162,9 +225,28 @@ pub fn deserialise_p1_message(message: &[String]) -> Result<UsageData, serde_jso
         }
     }
 
-    // Build the JSON text from the hash and deserialise it into UsageData.
-    let json = serde_json::to_string(&hash)?;
-    serde_json::from_str(&json)
+    // Required records first (field order matters): a frame missing one
+    // is dropped before the optional records matter, so their absence is
+    // not counted for a discarded frame.
+    Ok(UsageData {
+        electricity_timestamp: hash
+            .remove("0-0:1.0.0")
+            .ok_or(DeserialiseError("0-0:1.0.0"))?,
+        power_receiving: hash
+            .remove("1-0:1.7.0")
+            .ok_or(DeserialiseError("1-0:1.7.0"))?,
+        power_returning: hash
+            .remove("1-0:2.7.0")
+            .ok_or(DeserialiseError("1-0:2.7.0"))?,
+        electricity_returned_reading_low_tariff: optional_record(&mut hash, "1-0:2.8.1"),
+        electricity_returned_reading_normal_tariff: optional_record(&mut hash, "1-0:2.8.2"),
+        electricity_reading_low_tariff: optional_record(&mut hash, "1-0:1.8.1"),
+        electricity_reading_normal_tariff: optional_record(&mut hash, "1-0:1.8.2"),
+        gas_reading: optional_record(&mut hash, "0-1:24.2.1"),
+        gas_timestamp: optional_record(&mut hash, "gas_timestamp"),
+        voltage: optional_record(&mut hash, "1-0:32.7.0"),
+        current: optional_record(&mut hash, "1-0:31.7.0"),
+    })
 }
 
 #[cfg(test)]
@@ -220,40 +302,40 @@ mod tests {
                 value: 0.0,
                 unit: "kW".to_string(),
             }),
-            electricity_returned_reading_low_tariff: Reading::Measurement(Measurement {
+            electricity_returned_reading_low_tariff: Some(Reading::Measurement(Measurement {
                 value: 0.0,
                 unit: "kWh".to_string(),
-            }),
-            electricity_returned_reading_normal_tariff: Reading::Measurement(Measurement {
+            })),
+            electricity_returned_reading_normal_tariff: Some(Reading::Measurement(Measurement {
                 value: 0.0,
                 unit: "kWh".to_string(),
-            }),
-            electricity_reading_low_tariff: Reading::Measurement(Measurement {
+            })),
+            electricity_reading_low_tariff: Some(Reading::Measurement(Measurement {
                 value: 2134.177,
                 unit: "kWh".to_string(),
-            }),
-            electricity_reading_normal_tariff: Reading::Measurement(Measurement {
+            })),
+            electricity_reading_normal_tariff: Some(Reading::Measurement(Measurement {
                 value: 3448.211,
                 unit: "kWh".to_string(),
-            }),
-            gas_reading: Reading::Measurement(Measurement {
+            })),
+            gas_reading: Some(Reading::Measurement(Measurement {
                 value: 3799.479,
                 unit: "m3".to_string(),
-            }),
-            gas_timestamp: Reading::Timestamp(Timestamp {
+            })),
+            gas_timestamp: Some(Reading::Timestamp(Timestamp {
                 timestamp: FixedOffset::east_opt(3600)
                     .unwrap()
                     .with_ymd_and_hms(2010, 12, 21, 1, 5, 11)
                     .unwrap(),
-            }),
-            voltage: Reading::Measurement(Measurement {
+            })),
+            voltage: Some(Reading::Measurement(Measurement {
                 value: 236.7,
                 unit: "V".to_string(),
-            }),
-            current: Reading::Measurement(Measurement {
+            })),
+            current: Some(Reading::Measurement(Measurement {
                 value: 1.0,
                 unit: "A".to_string(),
-            }),
+            })),
         };
         assert_eq!(result.unwrap(), expected);
     }
@@ -282,15 +364,71 @@ mod tests {
             "1-0:1.7.0(00.229)".to_string(),
         ];
         let result = deserialise_p1_message(&message);
-        // Deserialisation fails because power_receiving is missing.
-        assert!(result.is_err());
+        // Deserialisation fails: power_receiving is required and missing.
+        assert_eq!(result, Err(DeserialiseError("1-0:1.7.0")));
     }
 
     #[test]
     fn test_empty_frame_fails_deserialisation() {
-        // An empty frame has no readings at all, so deserialisation fails.
+        // An empty frame has no readings at all, so deserialisation fails
+        // on the first required record.
         let message: [String; 0] = [];
-        assert!(deserialise_p1_message(&message).is_err());
+        assert_eq!(
+            deserialise_p1_message(&message),
+            Err(DeserialiseError("0-0:1.0.0"))
+        );
+    }
+
+    #[test]
+    fn test_missing_optional_records_degrade_to_none() {
+        // Plan phase 3, item 4: a frame with only the required records
+        // still deserialises; every optional record is `None` and counted
+        // in MISSING_RECORDS instead of dropping the whole frame.
+        let message: [String; 3] = [
+            "0-0:1.0.0(201221010833W)".to_string(),
+            "1-0:1.7.0(00.229*kW)".to_string(),
+            "1-0:2.7.0(00.000*kW)".to_string(),
+        ];
+        let before = MISSING_RECORDS.load(Ordering::Relaxed);
+        let result = deserialise_p1_message(&message).unwrap();
+        // The required records survive intact.
+        assert!(matches!(
+            result.electricity_timestamp,
+            Reading::Timestamp(_)
+        ));
+        assert_eq!(
+            result.power_receiving,
+            Reading::Measurement(Measurement {
+                value: 0.229,
+                unit: "kW".to_string()
+            })
+        );
+        // All eight optional records are None (this test is the only one
+        // that increments the counter, so the delta is exact).
+        assert!(result.electricity_returned_reading_low_tariff.is_none());
+        assert!(result.electricity_returned_reading_normal_tariff.is_none());
+        assert!(result.electricity_reading_low_tariff.is_none());
+        assert!(result.electricity_reading_normal_tariff.is_none());
+        assert!(result.gas_reading.is_none());
+        assert!(result.gas_timestamp.is_none());
+        assert!(result.voltage.is_none());
+        assert!(result.current.is_none());
+        assert_eq!(MISSING_RECORDS.load(Ordering::Relaxed) - before, 8);
+    }
+
+    #[test]
+    fn test_missing_required_record_fails() {
+        // Power without the timestamp: the required records are checked
+        // before the optional ones, so the frame fails with the missing
+        // required record and no optional records are counted for it.
+        let message: [String; 2] = [
+            "1-0:1.7.0(00.229*kW)".to_string(),
+            "1-0:2.7.0(00.000*kW)".to_string(),
+        ];
+        assert_eq!(
+            deserialise_p1_message(&message),
+            Err(DeserialiseError("0-0:1.0.0"))
+        );
     }
 
     #[test]
@@ -329,17 +467,17 @@ mod tests {
         );
         assert_eq!(
             result.voltage,
-            Reading::Measurement(Measurement {
+            Some(Reading::Measurement(Measurement {
                 value: 236.7,
                 unit: "V".to_string()
-            })
+            }))
         );
         assert_eq!(
             result.gas_reading,
-            Reading::Measurement(Measurement {
+            Some(Reading::Measurement(Measurement {
                 value: 3799.479,
                 unit: "m3".to_string()
-            })
+            }))
         );
     }
 }

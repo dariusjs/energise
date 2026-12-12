@@ -179,7 +179,6 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
- "serde",
  "wasm-bindgen",
  "windows-link 0.2.1",
 ]
@@ -290,8 +289,6 @@ dependencies = [
  "influx_db_client",
  "log",
  "reqwest",
- "serde",
- "serde_json",
  "serialport",
  "tokio",
 ]

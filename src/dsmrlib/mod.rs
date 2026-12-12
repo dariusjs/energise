@@ -13,6 +13,24 @@ use log::{error, info};
 /// limit during an InfluxDB outage (a Pi with limited RAM could OOM).
 const CHANNEL_CAPACITY: usize = 10;
 
+/// Rate-limit policy for recurring per-frame error logs (parse errors in
+/// serial.rs, missing-optional-record notes in parser.rs): log the first
+/// `ERROR_LOG_FIRST` in full, then every `ERROR_LOG_EVERY`th, each noting
+/// the running total. A persistent failure mode (meter firmware change,
+/// flaky cable, a record that stopped appearing) would otherwise emit one
+/// log line per frame forever — ~86k lines/day on the Pi.
+pub(crate) const ERROR_LOG_FIRST: u64 = 5;
+pub(crate) const ERROR_LOG_EVERY: u64 = 100;
+
+/// Whether the `total`th occurrence of a recurring per-frame error should
+/// be logged: the first `ERROR_LOG_FIRST` in full, then every
+/// `ERROR_LOG_EVERY`th. The counters still track every occurrence — only
+/// the log is sampled. Pure function so the gating rule is unit-testable
+/// at its boundaries.
+pub(crate) fn should_log_repeated_error(total: u64) -> bool {
+    total <= ERROR_LOG_FIRST || total.is_multiple_of(ERROR_LOG_EVERY)
+}
+
 #[derive(Debug)]
 pub struct DsmrClient {
     pub serial_device: String,
@@ -70,3 +88,41 @@ impl DsmrClient {
 // Point-building lives in src/dsmrlib/points.rs.
 // Parser tests live in src/dsmrlib/parser.rs.
 // Serial tests live in src/dsmrlib/serial.rs.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_log_repeated_error_rate_limits() {
+        // The first ERROR_LOG_FIRST occurrences are logged in full ...
+        for total in 1..=ERROR_LOG_FIRST {
+            assert!(
+                should_log_repeated_error(total),
+                "occurrence {} should be logged in full",
+                total
+            );
+        }
+        // ... occurrences in between are silent ...
+        for total in (ERROR_LOG_FIRST + 1)..ERROR_LOG_EVERY {
+            assert!(
+                !should_log_repeated_error(total),
+                "occurrence {} should be silent",
+                total
+            );
+        }
+        // ... then every ERROR_LOG_EVERYth, each noting the running total.
+        for multiple in (ERROR_LOG_EVERY..=1000).step_by(ERROR_LOG_EVERY as usize) {
+            assert!(
+                should_log_repeated_error(multiple),
+                "occurrence {} should be logged",
+                multiple
+            );
+            assert!(
+                !should_log_repeated_error(multiple + 1),
+                "occurrence {} should be silent",
+                multiple + 1
+            );
+        }
+    }
+}
