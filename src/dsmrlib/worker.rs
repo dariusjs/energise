@@ -28,6 +28,16 @@ const WRITE_RETRY_START: Duration = Duration::from_secs(1);
 const WRITE_RETRY_MAX: Duration = Duration::from_secs(30);
 const WRITE_MAX_ATTEMPTS: u32 = 3;
 
+/// Capacity of the internal std→tokio bridge channel inside `run` (plan
+/// phase 3, item 8). It was 1, which parked the drain task against the
+/// store loop on every frame: fine at 1 frame/sec, but a small buffer lets
+/// the reader run a few frames ahead of the writer cheaply if frames are
+/// ever batched or the meter rate increases. `UsageData` is a few hundred
+/// bytes, so the memory cost is a few kilobytes, and the total pipeline
+/// depth stays bounded (the reader→worker `sync_channel` plus this), so
+/// back-pressure still reaches the serial port during an InfluxDB outage.
+const INTERNAL_CHANNEL_CAPACITY: usize = 8;
+
 /// Storage trait: writes one frame's UsageData to a storage backend.
 // The trait is only used within this crate, so the async_fn_in_trait
 // lint (auto-trait bounds on the Future) is intentionally suppressed.
@@ -51,7 +61,7 @@ pub async fn run<S: Storage>(receiver: std::sync::mpsc::Receiver<UsageData>, sto
     // recv() is offloaded to a dedicated blocking task, so it doesn't stall
     // the async runtime; frames pass through a bounded async channel to the
     // worker loop, where each one is stored asynchronously.
-    let (async_sender, mut async_receiver) = tokio::sync::mpsc::channel(1);
+    let (async_sender, mut async_receiver) = tokio::sync::mpsc::channel(INTERNAL_CHANNEL_CAPACITY);
     // The receiver is owned so it can be moved into the spawn_blocking
     // closure (a reference to it wouldn't be Send). The blocking task keeps
     // draining the std channel; blocking_send keeps back-pressure between

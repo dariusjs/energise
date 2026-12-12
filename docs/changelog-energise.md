@@ -199,6 +199,30 @@ reliability plan ([plan.md](../plan.md)).
   frame. The existing `MockStore` loop test and the `tests/pipeline.rs`
   caller were updated for `run`'s new `()` return.
 
+#### Widen the worker's internal channel (Phase 3.8)
+
+- `worker::run` (`src/dsmrlib/worker.rs`) bridged the reader's std channel
+  to the async store loop through a `tokio::sync::mpsc::channel(1)`, so the
+  drain task parked against the store loop on every frame. Fine at
+  1 frame/sec, but the capacity serialised reader and writer more tightly
+  than the pipeline needs.
+- The capacity is now the named constant `INTERNAL_CHANNEL_CAPACITY = 8`
+  (the top of the plan's 4–8 range): the drain task can run a few frames
+  ahead of the store loop, decoupling reader from writer cheaply if frames
+  are ever batched or the meter rate increases. `UsageData` is a few
+  hundred bytes, so the memory cost is a few kilobytes on the Pi.
+- Back-pressure is unchanged in kind: the total pipeline depth stays
+  bounded (the reader→worker `sync_channel(10)` plus this 8), so a
+  prolonged InfluxDB outage still blocks the reader thread and reaches the
+  serial port instead of growing without limit. Graceful shutdown still
+  drains every queued frame before the worker exits — the wider buffer only
+  means more frames can be in flight, and the Phase 1.2/1.3 drain
+  guarantees hold.
+- No new test: channel capacity is not observable through the public API
+  without timing-dependent assertions, and the existing loop/pipeline tests
+  exercise the bridge unchanged (they pass 1–2 frames, which any capacity
+  ≥ 1 handles identically).
+
 ### Verification
 
 - `cargo fmt` — clean
@@ -207,7 +231,7 @@ reliability plan ([plan.md](../plan.md)).
   unit-test count rose from 22 to 23 with Phase 3.5's
   `test_fall_back_hour_is_unambiguous_with_the_suffix` and to 24 with
   Phase 3.7's `store_error_is_counted_and_collection_continues`; Phase 3.6
-  is a structural change and added no test.
+  and 3.8 are structural/capacity changes and added no test.
 
 ## 0.4.1
 

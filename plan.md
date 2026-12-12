@@ -15,10 +15,11 @@ error tracking, and end-to-end integration tests. See the changelog for details.
 Phase 3 items 1 (bounded InfluxDB startup retry), 3 (rate-limit
 parse-error logging), 4 (partial-parsing policy: degrade gracefully),
 5 (DST ambiguity comment in `parse_date`), 6 (hoist the points conversion
-out of the InfluxDB write retry loop), and 7 (make the worker-loop error
-contract explicit) are complete (2026-12-12) and documented in the
-changelog under "plan phase 3". Completed items are removed from the
-lists below; the changelog is the record.
+out of the InfluxDB write retry loop), 7 (make the worker-loop error
+contract explicit), and 8 (widen the worker's internal channel) are
+complete (2026-12-12) and documented in the changelog under "plan phase
+3". Completed items are removed from the lists below; the changelog is
+the record.
 
 ## Phase 3: remaining stability and performance improvements
 
@@ -82,12 +83,6 @@ the note under it).
     `tests/pipeline.rs`).
 
 ### Performance (minor — at ~1 frame/sec none of this is urgent)
-
-- [ ] **8. Widen the worker's internal channel.**
-  The `tokio::sync::mpsc::channel(1)` in `worker::run` serialises `store()`
-  calls. Fine at 1 frame/sec, but capacity 4–8 decouples reader from writer
-  cheaply if frames are ever batched or the meter rate increases.
-  - One-line change; memory cost is a few kilobytes.
 
 - [ ] **9. Move the initial serial port open off the main async context.**
   `DsmrClient::stream` (`src/dsmrlib/mod.rs`) calls `serial::open_port` on the
