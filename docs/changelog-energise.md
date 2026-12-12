@@ -113,15 +113,39 @@ reliability plan ([plan.md](../plan.md)).
   counter rose). Existing parser/points/worker/pipeline fixtures updated
   for the `Option` fields.
 
+### Changed (plan phase 3)
+
+#### Comment the DST ambiguity handling in `parse_date` (Phase 3.5)
+
+- Plan item 5, comment-only with no behaviour change: `parse_date`'s
+  `.single()` on the `YYMMDDHHMMSS` + S/W suffix looked like it "picked
+  one of the two instants" during the autumn fall-back hour, and a future
+  maintainer might "fix" that into a panic or into `.earliest()`/`.latest()`.
+- The new comment above the `.single()` call in `src/dsmrlib/parser.rs`
+  explains the actual mechanism: the meter's `S`/`W` suffix pins the offset
+  (summer CEST +2h, winter CET +1h), so the local time is interpreted
+  against a **fixed** offset, never against a DST-observing time zone.
+  With a fixed offset the local→instant mapping is one-to-one — no local
+  time is ambiguous or nonexistent, not even during the fall-back hour —
+  so `.single()` resolves to exactly one instant for every timestamp the
+  function accepts. (This refines the plan's framing: `.single()` never
+  faced two candidates here.) And if the code ever moved to a real
+  DST-observing zone, `.single()` would remain the right call: it refuses
+  ambiguous and nonexistent local times with `None` → `InvalidInput`
+  (logged and skipped) instead of silently guessing one of the two
+  instants.
+- The claim is pinned by a new test,
+  `test_fall_back_hour_is_unambiguous_with_the_suffix`: 2010-10-31 02:30
+  — the EU autumn fall-back hour — parses under both suffixes and
+  resolves to two distinct instants an hour apart (`+01:00` vs `+02:00`).
+
 ### Verification
 
 - `cargo fmt` — clean
 - `cargo clippy --all-targets --all-features -- -D warnings` — clean
-- `cargo test` — 22 unit tests + 4 integration tests passed, 0 failed
-  (up from 19 unit tests + 3 integration tests: three new unit tests and
-  one new integration test, listed under Phase 3.4 above; the 3.3
-  boundary test moved to `src/dsmrlib/mod.rs` as
-  `test_should_log_repeated_error_rate_limits`)
+- `cargo test` — 23 unit tests + 4 integration tests passed, 0 failed
+  (up from 22 unit tests + 4 integration tests; the new test is
+  `test_fall_back_hour_is_unambiguous_with_the_suffix` under Phase 3.5)
 
 ## 0.4.1
 

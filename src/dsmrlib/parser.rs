@@ -133,6 +133,20 @@ pub fn parse_date(date: &str) -> Result<DateTime<FixedOffset>, ErrorKind> {
     let date = &date[..date.len() - 1];
     let offset = FixedOffset::east_opt(secs).expect("FixedOffset::east out of bounds");
 
+    // DST ambiguity (plan phase 3, item 5) — do not "fix" the `.single()`
+    // below into `.earliest()`/`.latest()` or a panic. The meter's `S`/`W`
+    // suffix already says which offset it stamped the timestamp with
+    // (summer CEST +2h, winter CET +1h), so the local time is interpreted
+    // against a *fixed* offset, never against a DST-observing time zone.
+    // With a fixed offset the local→instant mapping is one-to-one: no local
+    // time is ambiguous or nonexistent — including during the autumn
+    // fall-back hour, when a DST-observing zone would see 02:00–03:00
+    // twice — so `.single()` resolves to exactly one instant for every
+    // timestamp this function accepts. And if this ever moved to a real
+    // DST-observing zone, `.single()` would remain the right call: it
+    // refuses ambiguous and nonexistent local times with `None` (→
+    // InvalidInput, logged and skipped) instead of silently guessing one
+    // of the two instants.
     match NaiveDateTime::parse_from_str(date, "%y%m%d%H%M%S") {
         Ok(naive_date) => match offset.from_local_datetime(&naive_date).single() {
             Some(datetime) => Ok(datetime),
@@ -347,6 +361,23 @@ mod tests {
         // The parsed datetime carries the +2h summer (CEST) offset.
         // The parsed datetime is 2020-12-21 01:08:33 with a +2h (CEST) offset.
         assert_eq!(offset.to_string(), "2020-12-21 01:08:33 +02:00");
+    }
+
+    #[test]
+    fn test_fall_back_hour_is_unambiguous_with_the_suffix() {
+        // 2010-10-31 02:30 local is the ambiguous autumn fall-back hour in
+        // a DST-observing zone (EU: last Sunday of October) — but the DSMR
+        // suffix pins the offset, so the same wall-clock time resolves to
+        // two distinct instants (an hour apart), one per suffix, and
+        // `.single()` accepts both (plan phase 3, item 5).
+        assert_eq!(
+            parse_date("101031023000W").unwrap().to_string(),
+            "2010-10-31 02:30:00 +01:00"
+        );
+        assert_eq!(
+            parse_date("101031023000S").unwrap().to_string(),
+            "2010-10-31 02:30:00 +02:00"
+        );
     }
 
     #[test]

@@ -13,10 +13,10 @@ bounded channel, frame-loss counters, graceful shutdown, heartbeat file, parser
 error tracking, and end-to-end integration tests. See the changelog for details.
 
 Phase 3 items 1 (bounded InfluxDB startup retry), 3 (rate-limit
-parse-error logging), and 4 (partial-parsing policy: degrade gracefully)
-are complete (2026-12-12) and documented in the changelog under
-"plan phase 3". Completed items are removed from the lists below; the
-changelog is the record.
+parse-error logging), 4 (partial-parsing policy: degrade gracefully),
+and 5 (DST ambiguity comment in `parse_date`) are complete (2026-12-12)
+and documented in the changelog under "plan phase 3". Completed items
+are removed from the lists below; the changelog is the record.
 
 ## Phase 3: remaining stability and performance improvements
 
@@ -78,16 +78,6 @@ the note under it).
     that a corrupt frame is dropped while the frame behind it still reaches
     the store (mirror `malformed_frame_is_counted_and_skipped` in
     `tests/pipeline.rs`).
-
-- [ ] **5. Comment the DST ambiguity handling in `parse_date`.**
-  `parse_date` (`src/dsmrlib/parser.rs`) uses `.single()` for the
-  `YYMMDDHHMMSS` + S/W suffix. During the autumn fall-back hour a local time
-  is ambiguous and `.single()` picks one of the two instants. For a 1s-periodic
-  feed this is fine (you get one or the other, never a gap), but it looks like
-  a bug and a future maintainer might "fix" it into a panic.
-  - Add a comment explaining the S/W suffix already disambiguates summer/winter
-    in the DSMR format, and that `.single()` is the correct choice here.
-  - No behaviour change.
 
 ### Performance (minor — at ~1 frame/sec none of this is urgent)
 
