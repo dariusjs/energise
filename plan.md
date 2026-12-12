@@ -14,7 +14,8 @@ error tracking, and end-to-end integration tests. See the changelog for details.
 
 Phase 3 items 1 (bounded InfluxDB startup retry), 3 (rate-limit
 parse-error logging), 4 (partial-parsing policy: degrade gracefully),
-and 5 (DST ambiguity comment in `parse_date`) are complete (2026-12-12)
+5 (DST ambiguity comment in `parse_date`), and 6 (hoist the points
+conversion out of the InfluxDB write retry loop) are complete (2026-12-12)
 and documented in the changelog under "plan phase 3". Completed items
 are removed from the lists below; the changelog is the record.
 
@@ -80,15 +81,6 @@ the note under it).
     `tests/pipeline.rs`).
 
 ### Performance (minor — at ~1 frame/sec none of this is urgent)
-
-- [ ] **6. Hoist the points conversion out of the InfluxDB write retry loop.**
-  `InfluxDbStore::store` (`src/dsmrlib/worker.rs`) rebuilds points via
-  `usage_to_points` on every retry attempt. Conversion failures currently
-  consume retry attempts and are counted as skips.
-  - Convert once before the retry loop; a conversion failure skips the frame
-    immediately without retrying (it will never succeed on retry).
-  - Retries then only re-issue the network call, which is the only thing that
-    can transiently fail.
 
 - [ ] **7. Make the worker-loop error contract explicit.**
   `worker::run` does `store(&data).await?` (`src/dsmrlib/worker.rs`), which

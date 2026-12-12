@@ -106,30 +106,36 @@ impl InfluxDbStore {
 
 impl Storage for InfluxDbStore {
     async fn store(&self, data: &UsageData) -> Result<(), Box<dyn Error>> {
+        // Convert the frame to points once, before the retry loop. The
+        // conversion is deterministic, so a failure can never succeed on
+        // retry — the frame is skipped immediately instead of burning
+        // attempts on work that will always fail the same way. Retries
+        // below then only re-issue the network call, which is the only
+        // step that can transiently fail (plan phase 3, item 6).
+        let points = match usage_to_points(data) {
+            Ok(points) => points,
+            Err(e) => {
+                // Count it so the loss is visible in the summary.
+                let skipped = FRAMES_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+                log::error!(
+                    "Failed to convert usage data to points ({} frames skipped so far): {}",
+                    skipped,
+                    e
+                );
+                return Ok(());
+            }
+        };
         // Retry the write with exponential backoff; if it still fails, skip
         // this frame and continue so a transient InfluxDB/network blip
-        // doesn't end the worker (plan 1.2). Points are rebuilt each attempt
-        // because write_points consumes them.
+        // doesn't end the worker (plan 1.2). write_points takes the points
+        // by value, but it only serialises them into the line protocol —
+        // passing &points re-sends the same converted points on every
+        // attempt, so the conversion above is never repeated.
         let mut delay = WRITE_RETRY_START;
         for attempt in 1..=WRITE_MAX_ATTEMPTS {
-            let points = match usage_to_points(data) {
-                Ok(points) => points,
-                Err(e) => {
-                    // A conversion failure is deterministic: retrying won't
-                    // help, so skip the frame. Count it so the loss is
-                    // visible in the summary.
-                    let skipped = FRAMES_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
-                    log::error!(
-                        "Failed to convert usage data to points ({} frames skipped so far): {}",
-                        skipped,
-                        e
-                    );
-                    return Ok(());
-                }
-            };
             match self
                 .client
-                .write_points(points, Some(Precision::Nanoseconds), None)
+                .write_points(&points, Some(Precision::Nanoseconds), None)
                 .await
             {
                 Ok(()) => return Ok(()),

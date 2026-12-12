@@ -139,13 +139,40 @@ reliability plan ([plan.md](../plan.md)).
   — the EU autumn fall-back hour — parses under both suffixes and
   resolves to two distinct instants an hour apart (`+01:00` vs `+02:00`).
 
+#### Hoist the points conversion out of the InfluxDB write retry loop (Phase 3.6)
+
+- `InfluxDbStore::store` (`src/dsmrlib/worker.rs`) rebuilt the frame's
+  points via `usage_to_points` on **every** retry attempt inside the
+  exponential-backoff loop. The conversion is deterministic, so rebuilding
+  it per attempt was wasted work, and a conversion failure sat inside the
+  loop where it could be mistaken for something a retry might fix.
+- The conversion now happens **once**, before the retry loop. A conversion
+  failure skips the frame immediately — counting `FRAMES_SKIPPED`, logging,
+  and returning without consuming any retry attempt — because it will never
+  succeed on retry. The retries then only re-issue the network call, which
+  is the only step that can transiently fail.
+- The old code carried the comment "Points are rebuilt each attempt because
+  `write_points` consumes them." That is not true of `influx_db_client`
+  0.7.0: `write_points` takes the points by value only to serialise them
+  eagerly into the line protocol, and the crate provides
+  `impl IntoIterator for &Points`, so the loop passes `&points` and re-sends
+  the same converted points on every attempt — no clone, no rebuild. The
+  stale comment is replaced.
+- Externally observable behaviour is unchanged: the skip counter, the log
+  messages, and the backoff/give-up logic are identical — this only removes
+  the redundant per-attempt conversion. No new test: `usage_to_points` never
+  returns `Err` in practice (its `Result` is defensive), and the existing
+  tests exercise the `MockStore` path rather than `InfluxDbStore`'s network
+  path, so there is no new behaviour to pin.
+
 ### Verification
 
 - `cargo fmt` — clean
 - `cargo clippy --all-targets --all-features -- -D warnings` — clean
-- `cargo test` — 23 unit tests + 4 integration tests passed, 0 failed
-  (up from 22 unit tests + 4 integration tests; the new test is
-  `test_fall_back_hour_is_unambiguous_with_the_suffix` under Phase 3.5)
+- `cargo test` — 23 unit tests + 4 integration tests passed, 0 failed. The
+  unit-test count rose from 22 to 23 with Phase 3.5's
+  `test_fall_back_hour_is_unambiguous_with_the_suffix`; Phase 3.6 is a
+  structural change and added no test.
 
 ## 0.4.1
 
