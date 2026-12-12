@@ -14,10 +14,11 @@ error tracking, and end-to-end integration tests. See the changelog for details.
 
 Phase 3 items 1 (bounded InfluxDB startup retry), 3 (rate-limit
 parse-error logging), 4 (partial-parsing policy: degrade gracefully),
-5 (DST ambiguity comment in `parse_date`), and 6 (hoist the points
-conversion out of the InfluxDB write retry loop) are complete (2026-12-12)
-and documented in the changelog under "plan phase 3". Completed items
-are removed from the lists below; the changelog is the record.
+5 (DST ambiguity comment in `parse_date`), 6 (hoist the points conversion
+out of the InfluxDB write retry loop), and 7 (make the worker-loop error
+contract explicit) are complete (2026-12-12) and documented in the
+changelog under "plan phase 3". Completed items are removed from the
+lists below; the changelog is the record.
 
 ## Phase 3: remaining stability and performance improvements
 
@@ -81,19 +82,6 @@ the note under it).
     `tests/pipeline.rs`).
 
 ### Performance (minor — at ~1 frame/sec none of this is urgent)
-
-- [ ] **7. Make the worker-loop error contract explicit.**
-  `worker::run` does `store(&data).await?` (`src/dsmrlib/worker.rs`), which
-  propagates any `Storage` error and ends the worker loop — currently masked
-  because `InfluxDbStore::store` swallows its own errors after exhausting
-  retries. Any future `Storage` impl that returns `Err` (the test `MockStore`
-  never does) would silently end collection.
-  - Choose one contract and encode it: either (a) log-and-continue on store
-    error, counting it, or (b) treat it as fatal and exit the process loudly
-    so the watchdog/systemd notices. Option (b) matches the "no silent
-    failure" goal; option (a) matches the current de-facto behaviour.
-  - Whatever is chosen, make `MockStore` in the tests exercise it (a
-    `FailingStore` that errors once, then succeeds) so the contract is tested.
 
 - [ ] **8. Widen the worker's internal channel.**
   The `tokio::sync::mpsc::channel(1)` in `worker::run` serialises `store()`

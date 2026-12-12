@@ -1,5 +1,6 @@
 use super::parser::UsageData;
 use super::points::usage_to_points;
+use super::should_log_repeated_error;
 use influx_db_client::Precision;
 use std::error::Error;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,11 +9,14 @@ use std::time::Duration;
 /// Frame-loss counters (silent-failure risk: "no visibility into frame
 /// loss"). FRAMES_RECEIVED counts every frame handed to the worker loop;
 /// FRAMES_SKIPPED counts frames dropped after exhausted write retries or a
-/// failed point conversion. Both are logged at each skip and summarised when
-/// the worker exits, so an InfluxDB outage leaves a visible trail instead of
-/// only repeated "Giving up on this frame" lines.
+/// failed point conversion; STORE_ERRORS counts frames the `Storage` impl
+/// returned `Err` for — a per-frame failure the worker logs, counts, and
+/// skips rather than propagating (plan phase 3, item 7). All are summarised
+/// when the worker exits, so an InfluxDB outage or a misbehaving store
+/// leaves a visible trail instead of failing silently.
 pub static FRAMES_RECEIVED: AtomicU64 = AtomicU64::new(0);
 pub static FRAMES_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub static STORE_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 /// Exponential-backoff bounds for retrying an InfluxDB write. The delay
 /// starts at `WRITE_RETRY_START` and doubles each failure, capped at
@@ -35,10 +39,14 @@ pub trait Storage {
 /// Worker loop: receive frames from the serial reader and store each one.
 /// Parameterised over `S: Storage` so tests can exercise the loop with the
 /// mock, without a real InfluxDB or serial port.
-pub async fn run<S: Storage>(
-    receiver: std::sync::mpsc::Receiver<UsageData>,
-    store: &S,
-) -> Result<(), Box<dyn Error>> {
+///
+/// This loop has **no error path**: a `store()` error is a per-frame failure
+/// that is logged, counted (`STORE_ERRORS`), and skipped — never propagated
+/// (plan phase 3, item 7). It returns only when the reader disconnects the
+/// channel. Propagating store errors would end collection and exit 0, which
+/// systemd's `Restart=on-failure` ignores, turning a storage problem into a
+/// silent failure.
+pub async fn run<S: Storage>(receiver: std::sync::mpsc::Receiver<UsageData>, store: &S) {
     // Loop until the reader thread disconnects the channel. The blocking
     // recv() is offloaded to a dedicated blocking task, so it doesn't stall
     // the async runtime; frames pass through a bounded async channel to the
@@ -71,7 +79,25 @@ pub async fn run<S: Storage>(
         match data {
             Some(data) => {
                 FRAMES_RECEIVED.fetch_add(1, Ordering::Relaxed);
-                store.store(&data).await?;
+                // Storage error contract (plan phase 3, item 7): a store()
+                // error is a per-frame failure, not a fatal one. Log it
+                // (rate-limited, like the parse-error and missing-record
+                // logs), count it, and keep collecting — the same
+                // degrade-gracefully philosophy as InfluxDbStore, which skips
+                // frames it can't write rather than ending the worker.
+                // Propagating the error would end collection and exit 0,
+                // which Restart=on-failure ignores — a silent failure — so
+                // run() has no error path at all.
+                if let Err(e) = store.store(&data).await {
+                    let total = STORE_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if should_log_repeated_error(total) {
+                        log::error!(
+                            "Store failed for a frame ({} store errors so far): {} — continuing",
+                            total,
+                            e
+                        );
+                    }
+                }
             }
             None => break, // sender dropped (reader disconnected).
         }
@@ -80,16 +106,19 @@ pub async fn run<S: Storage>(
     // loss counters so frame loss is visible even if the logs scrolled by.
     let received = FRAMES_RECEIVED.load(Ordering::Relaxed);
     let skipped = FRAMES_SKIPPED.load(Ordering::Relaxed);
-    if skipped > 0 {
+    let store_errors = STORE_ERRORS.load(Ordering::Relaxed);
+    let lost = skipped + store_errors;
+    if lost > 0 {
         log::error!(
-            "Worker finished: {} of {} received frames were skipped (lost to write failures or conversion errors)",
+            "Worker finished: {} of {} received frames were not stored ({} lost to write/conversion failures, {} to store errors)",
+            lost,
+            received,
             skipped,
-            received
+            store_errors
         );
     } else {
-        log::info!("Worker finished: {} frames received, 0 skipped", received);
+        log::info!("Worker finished: {} frames received, none lost", received);
     }
-    Ok(())
 }
 
 /// Real implementation: writes frames to an InfluxDB client.
@@ -187,6 +216,30 @@ mod tests {
         }
     }
 
+    /// A Storage impl that fails the first `store()` call, then succeeds.
+    /// Exercises the worker-loop error contract (plan phase 3, item 7): a
+    /// store() error is a per-frame failure that must not end collection.
+    struct FailingStore {
+        calls: Mutex<usize>,
+        stored: Mutex<Vec<UsageData>>,
+    }
+
+    impl Storage for FailingStore {
+        async fn store(&self, data: &UsageData) -> Result<(), Box<dyn Error>> {
+            let attempt = {
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                *calls
+            };
+            if attempt == 1 {
+                // Simulate a transient store failure on the first frame.
+                return Err("simulated store failure".into());
+            }
+            self.stored.lock().unwrap().push(data.clone());
+            Ok(())
+        }
+    }
+
     /// A UsageData fixture with one measurement and a timestamp.
     fn sample_usage_data() -> UsageData {
         UsageData {
@@ -267,9 +320,45 @@ mod tests {
         let mock = MockStore {
             stored: Mutex::new(Vec::new()),
         };
-        run(receiver, &mock).await.unwrap();
+        run(receiver, &mock).await;
         let stored = mock.stored.lock().unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0], data);
+    }
+
+    #[tokio::test]
+    async fn store_error_is_counted_and_collection_continues() {
+        // Plan phase 3, item 7: a store() error is a per-frame failure, not
+        // a fatal one. FailingStore errors on the first frame then succeeds;
+        // the worker must count the error, keep collecting, and store the
+        // second frame. run() has no error path, so no `.unwrap()` is needed.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        // A distinct second frame, so the test proves the *second* one was
+        // stored (the first was dropped by the simulated error).
+        let mut frame_two = sample_usage_data();
+        frame_two.power_receiving = Reading::Measurement(Measurement {
+            value: 9.999,
+            unit: "kW".to_string(),
+        });
+        let second = frame_two.clone();
+        std::thread::spawn(move || {
+            // First frame: FailingStore errors on it. Second: stored.
+            let _ = sender.send(sample_usage_data());
+            let _ = sender.send(second);
+            // Dropping the sender disconnects the channel, ending the loop.
+        });
+        let store = FailingStore {
+            calls: Mutex::new(0),
+            stored: Mutex::new(Vec::new()),
+        };
+        let before = STORE_ERRORS.load(Ordering::Relaxed);
+        run(receiver, &store).await;
+        let after = STORE_ERRORS.load(Ordering::Relaxed);
+        // The first frame's store error was counted exactly once ...
+        assert_eq!(after - before, 1, "the store error should be counted");
+        // ... and collection continued: the second frame was stored.
+        let stored = store.stored.lock().unwrap();
+        assert_eq!(stored.len(), 1, "only the successful frame is stored");
+        assert_eq!(stored[0], frame_two, "the second frame should be stored");
     }
 }

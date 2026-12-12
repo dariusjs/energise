@@ -75,13 +75,16 @@ impl DsmrClient {
             serial::get_meter_data(lines, sender, &self.serial_device, shutdown, last_frame_ms)
         });
         // Run the worker loop, then join the reader thread so its result is
-        // reported instead of vanishing (per plan 1.3).
-        let result = worker::run(receiver, store).await;
+        // reported instead of vanishing (per plan 1.3). The worker loop has
+        // no error path (plan phase 3, item 7): store errors are logged,
+        // counted, and skipped inside run(), so this always completes — the
+        // only error stream() can return is the initial port open above.
+        worker::run(receiver, store).await;
         match handle.join() {
             Ok(_) => info!("Reader thread finished"),
             Err(_) => error!("Reader thread panicked"),
         }
-        result
+        Ok(())
     }
 }
 

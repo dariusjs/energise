@@ -165,14 +165,49 @@ reliability plan ([plan.md](../plan.md)).
   tests exercise the `MockStore` path rather than `InfluxDbStore`'s network
   path, so there is no new behaviour to pin.
 
+#### Make the worker-loop error contract explicit (Phase 3.7)
+
+- `worker::run` (`src/dsmrlib/worker.rs`) did `store(&data).await?`, so any
+  `Storage` error propagated out of the loop and ended collection. For the
+  real `InfluxDbStore` this never fired — it retries write failures and skips
+  frames it cannot convert, always returning `Ok` — but the contract was
+  implicit and fragile: a future `Storage` impl returning `Err` would end
+  collection *silently*, because `stream()`'s `Err` reaches `main.rs`'s
+  "Streaming stopped" arm, which logs but exits **0** (the same exit-0 shape
+  as the Phase 3.1 deviation), so systemd's `Restart=on-failure` never fires.
+- **Decision (the contract the plan asked to choose): (a) log-and-continue,
+  counting store errors.** Option (b) (fatal, exit loudly) matches the "no
+  silent failure" goal, but it would contradict the storage layer's own
+  skip-and-count philosophy (Phase 1.2), the deliberate "heartbeat reflects
+  reading, not storing" design, and the system's keep-collecting-through-
+  outages behaviour. The plan's test sketch — a store that "errors once,
+  then succeeds" — also only makes sense under (a).
+- The contract is now encoded in the type system: `run` returns `()` instead
+  of `Result<(), Box<dyn Error>>`, so the bare `?` cannot come back and the
+  loop genuinely has no error path — it returns only when the reader
+  disconnects. `stream()` correspondingly ends with `Ok(())` (its only error
+  remains the initial `open_port`, which propagates to `main`'s exit-1 path).
+- Store failures are visible, not silent: a new `STORE_ERRORS` counter
+  increments on every failed `store()` call, logged at `error!` under the
+  Phase 3.3 rate limit (`should_log_repeated_error`), and summarised at
+  worker exit next to the write/conversion skips — the exit summary now
+  reports total frames "not stored" (skips + store errors), so a misbehaving
+  store leaves a trail rather than failing quietly.
+- Test: `store_error_is_counted_and_collection_continues` — a `FailingStore`
+  errors on the first frame then succeeds; the worker counts the error
+  (`STORE_ERRORS` delta exactly 1), keeps going, and stores the second
+  frame. The existing `MockStore` loop test and the `tests/pipeline.rs`
+  caller were updated for `run`'s new `()` return.
+
 ### Verification
 
 - `cargo fmt` — clean
 - `cargo clippy --all-targets --all-features -- -D warnings` — clean
-- `cargo test` — 23 unit tests + 4 integration tests passed, 0 failed. The
+- `cargo test` — 24 unit tests + 4 integration tests passed, 0 failed. The
   unit-test count rose from 22 to 23 with Phase 3.5's
-  `test_fall_back_hour_is_unambiguous_with_the_suffix`; Phase 3.6 is a
-  structural change and added no test.
+  `test_fall_back_hour_is_unambiguous_with_the_suffix` and to 24 with
+  Phase 3.7's `store_error_is_counted_and_collection_continues`; Phase 3.6
+  is a structural change and added no test.
 
 ## 0.4.1
 

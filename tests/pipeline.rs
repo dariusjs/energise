@@ -178,7 +178,7 @@ fn start_pipeline(
     let store = Arc::new(MockStore::default());
     let worker_store = store.clone();
     let worker = tokio::spawn(async move {
-        worker::run(receiver, worker_store.as_ref()).await.unwrap();
+        worker::run(receiver, worker_store.as_ref()).await;
     });
     (store, shutdown, last_frame_ms, reader_thread, worker)
 }
