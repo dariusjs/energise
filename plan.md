@@ -12,9 +12,10 @@ and documented in [docs/changelog-energise.md](docs/changelog-energise.md):
 bounded channel, frame-loss counters, graceful shutdown, heartbeat file, parser
 error tracking, and end-to-end integration tests. See the changelog for details.
 
-Phase 3 item 1 (bounded InfluxDB startup retry) is complete (2026-12-12) and
-documented in the changelog under "plan phase 3". Completed items are removed
-from the lists below; the changelog is the record.
+Phase 3 items 1 (bounded InfluxDB startup retry) and 3 (rate-limit
+parse-error logging) are complete (2026-12-12) and documented in the
+changelog under "plan phase 3". Completed items are removed from the lists
+below; the changelog is the record.
 
 ## Phase 3: remaining stability and performance improvements
 
@@ -63,8 +64,10 @@ the note under it).
     `Result<Vec<String>>` shape if a wrapper keeps the tests simpler.
   - Add a `verify_checksum` function; on mismatch, increment a new
     `CHECKSUM_ERRORS: AtomicU64` counter (mirroring `PARSE_ERRORS`), log at
-    `warn!`, and *drop the frame* (do not forward it). Include the counter in
-    the exit summary in `read_frames` and in the worker/reader exit logs.
+    `warn!` — rate-limited like parse errors (first 5 in full, then every
+    100th; see the Phase 3.3 entry in the 0.5.0 changelog) — and *drop the
+    frame* (do not forward it). Include the counter in the exit summary in
+    `read_frames` and in the worker/reader exit logs.
   - Decide and document the policy for frames with no checksum line at all
     (DSMR 4 meters have none): accept them, or reject them — current meters
     always send one, so rejecting is the stricter choice.
@@ -74,18 +77,6 @@ the note under it).
     that a corrupt frame is dropped while the frame behind it still reaches
     the store (mirror `malformed_frame_is_counted_and_skipped` in
     `tests/pipeline.rs`).
-
-- [ ] **3. Rate-limit parse-error logging.**
-  A meter firmware change or a flaky cable produces one `error!` line per
-  frame, forever (~86k lines/day on the Pi). The `PARSE_ERRORS` counter is
-  good; the log volume is a real failure mode on an embedded target.
-  - In `read_frames` (`src/dsmrlib/serial.rs:136-143`), log the first 5 parse
-    errors in full, then every 100th (`total % 100 == 0`), each noting the
-    running total.
-  - Same treatment for any other per-frame `error!` paths added above
-    (checksum mismatches).
-  - No new dependencies needed; a simple counter check keeps it in the
-    spirit of the existing code.
 
 - [ ] **4. Decide the partial-parsing policy (degrade gracefully vs. stay strict).**
   `deserialise_p1_message` (`src/dsmrlib/parser.rs`) is all-or-nothing: one

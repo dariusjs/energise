@@ -37,12 +37,36 @@ reliability plan ([plan.md](../plan.md)).
   and unit-tested at the boundary (`retry_budget_trips_once_exhausted`):
   below the budget is false, exactly at and past it is true.
 
+#### Rate-limit parse-error logging (Phase 3.3)
+
+- A meter firmware change or a flaky cable produces one `error!` line per
+  frame, forever — ~86k lines/day on the Pi. The `PARSE_ERRORS` counter
+  already tracked the rate of lost frames; the log volume itself was the
+  remaining failure mode on an embedded target.
+- `read_frames` (`src/dsmrlib/serial.rs`) now logs the **first 5** parse
+  errors in full, then **every 100th** one, each noting the running total.
+  The counter still increments on every error and the reader-exit summary
+  still reports the full total, so the data-loss rate stays fully visible —
+  only the per-frame log is sampled.
+- The gating rule is a pure helper, `should_log_parse_error(total)`,
+  unit-tested at its boundaries (the first-5 window, the silent gap between
+  it and the 100th, the every-100th hits) — the same testability approach
+  as the 3.1 retry-budget helper.
+- No new dependencies; a counter check keeps it in the spirit of the
+  existing code. Small deviation from the plan's wording: clippy's
+  `manual_is_multiple_of` lint (Rust 1.100) prefers
+  `total.is_multiple_of(100)` over the plan's `total % 100 == 0`.
+- Plan item 2's checksum-mismatch logging should follow this same pattern
+  when implemented (cross-referenced in plan.md before removing item 3
+  from the plan).
+
 ### Verification
 
 - `cargo fmt` — clean
 - `cargo clippy --all-targets --all-features -- -D warnings` — clean
-- `cargo test` — 18 unit tests + 3 integration tests passed, 0 failed
-  (up from 17 unit tests; the new test is `retry_budget_trips_once_exhausted`)
+- `cargo test` — 19 unit tests + 3 integration tests passed, 0 failed
+  (up from 18 unit tests; the new test is
+  `test_should_log_parse_error_rate_limits`)
 
 ## 0.4.1
 

@@ -9,14 +9,22 @@ use std::time::Duration;
 
 /// Counts P1 messages that failed to deserialise (silent-failure risk:
 /// "parser errors are logged but not counted"). The running total is logged
-/// with each failure and summarised when the reader thread exits, so a meter
-/// firmware change that alters the P1 format shows up as a rising rate of
-/// lost frames rather than anonymous error lines.
+/// with the first few failures and then sampled (see `should_log_parse_error`)
+/// and summarised when the reader thread exits, so a meter firmware change
+/// that alters the P1 format shows up as a rising rate of lost frames rather
+/// than anonymous error lines.
 pub static PARSE_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 const BAUD_RATE: u32 = 115_200;
 const TIMEOUT: u64 = 1000;
 const REOPEN_DELAY: u64 = 500;
+/// Log the first `PARSE_ERROR_LOG_FIRST` parse errors in full, then every
+/// `PARSE_ERROR_LOG_EVERY`th one after that. A persistent failure mode
+/// (meter firmware change, flaky cable) would otherwise emit one `error!`
+/// line per frame forever — ~86k lines/day on the Pi. Only the log is
+/// sampled; the `PARSE_ERRORS` counter still tracks every error.
+const PARSE_ERROR_LOG_FIRST: u64 = 5;
+const PARSE_ERROR_LOG_EVERY: u64 = 100;
 
 /// Open the serial device with the settings P1 meters expect.
 ///
@@ -71,6 +79,19 @@ where
         }
     }
     Ok(frame)
+}
+
+/// Whether the `total`th parse error should be logged: the first
+/// `PARSE_ERROR_LOG_FIRST` in full, then every `PARSE_ERROR_LOG_EVERY`th.
+///
+/// A persistent failure mode (meter firmware change, flaky cable) would
+/// otherwise emit one `error!` line per frame forever. The `PARSE_ERRORS`
+/// counter still increments on every error and the exit summary reports the
+/// full total — only the per-frame log is sampled. Extracted as a pure
+/// function so the gating rule is unit-testable at its boundaries, the same
+/// approach as the retry-budget helper in the InfluxDB startup fix.
+fn should_log_parse_error(total: u64) -> bool {
+    total <= PARSE_ERROR_LOG_FIRST || total.is_multiple_of(PARSE_ERROR_LOG_EVERY)
 }
 
 /// The reader core: keeps collecting frames and sends each deserialised
@@ -134,11 +155,15 @@ where
             Ok(r) => r,
             Err(e) => {
                 let total = PARSE_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
-                log::error!(
-                    "Failure to deserialise p1 message ({} parse errors so far): {}",
-                    total,
-                    e
-                );
+                // Rate-limited: first few in full, then every 100th, each
+                // noting the running total (see `should_log_parse_error`).
+                if should_log_parse_error(total) {
+                    log::error!(
+                        "Failure to deserialise p1 message ({} parse errors so far): {}",
+                        total,
+                        e
+                    );
+                }
                 continue;
             }
         };
@@ -259,6 +284,39 @@ mod tests {
         ]);
         let frame = collect_frame(reader).unwrap();
         assert!(frame.is_empty());
+    }
+
+    #[test]
+    fn test_should_log_parse_error_rate_limits() {
+        // The first five parse errors are logged in full ...
+        for total in 1..=PARSE_ERROR_LOG_FIRST {
+            assert!(
+                should_log_parse_error(total),
+                "error {} should be logged in full",
+                total
+            );
+        }
+        // ... errors in between are silent ...
+        for total in (PARSE_ERROR_LOG_FIRST + 1)..PARSE_ERROR_LOG_EVERY {
+            assert!(
+                !should_log_parse_error(total),
+                "error {} should be silent",
+                total
+            );
+        }
+        // ... then every 100th, each noting the running total.
+        for multiple in (PARSE_ERROR_LOG_EVERY..=1000).step_by(PARSE_ERROR_LOG_EVERY as usize) {
+            assert!(
+                should_log_parse_error(multiple),
+                "error {} should be logged",
+                multiple
+            );
+            assert!(
+                !should_log_parse_error(multiple + 1),
+                "error {} should be silent",
+                multiple + 1
+            );
+        }
     }
 
     #[test]
